@@ -89,17 +89,23 @@ los valores nuevos son los exactos.
   `fluor_sample_dt_s`, `fluor_averages`), `start`, `cols`, `end` (cómo terminó:
   `done`, `stopped`, `app_closed`, `aborted_*`, `error: …`; desde el 26/10/2026,
   [pcr_fin_corrida.md](pcr_fin_corrida.md)), cadencia (`dt_mean`, `dt_p95`,
-  `dt_max`, `n`, `span`), `timeout_cfg`, `failed_cycles`, `timeouts`, `fresh`,
+  `dt_max`, `n`, `span`), `timeout_cfg`, `failed_cycles`, `timeouts`, `pid_changes`
+  (desde el 30/11/2026: ganancias editadas a media corrida, `none` si no hubo;
+  [pcr_temperature_control.md](pcr_temperature_control.md) §10.3), `fresh`,
   `adaptive`.
 - **`settings`**: snapshot **completo** de `settings.json` leído al arrancar la corrida,
   aplanado (`pidControllerRPM.KP_denat | 1.9`, `pcr_adaptive.ff_slope | …`). Cada archivo
   dice con qué sintonización se midió, sin depender del `settings.json` del Pi (en Newn1
-  hubo que deducir cosas de la curva por no tenerlo).
+  hubo que deducir cosas de la curva por no tenerlo). Es la config **al arrancar**: las
+  ganancias por fase se releen en cada fase, y lo que se editó a media corrida queda en la
+  fila `pid_changes` de `metadata`.
 - **`temperature`**: fila 1 = encabezado real (`<primario>|<secundario>|t_s|cycle|phase|heater_on_s`,
   los dos primeros según la fuente elegida); luego una fila por muestra. El loader del
   análisis sigue leyendo **por posición** las columnas 0–2.
 - **`photodetector`**: `cycle | photodetector | timeouts` (fila *k* = ciclo *k*, la última =
-  lectura final). El loader lee la columna `photodetector` por nombre.
+  lectura final). El loader lee la columna `photodetector` por nombre. Una **celda vacía** es
+  una lectura que falló (sin muestras válidas del ADS; desde el 30/11/2026,
+  [cambios_fluorescencia.md](cambios_fluorescencia.md) §4), no un 0.
 - **`photodetector_raw`**: `cycle | t_rel_s | light_on | voltage` (formato largo).
 
 **Respaldo CSV.** El guardado PCR es automático al final de una corrida de ~1 h y antes

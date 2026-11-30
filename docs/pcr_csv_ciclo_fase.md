@@ -156,6 +156,10 @@ pin falla, no se contabiliza.
   teardown** se congela en el último valor: el heater está apagado.
 - Es **monótono**: el tiempo de cada transición se toma dentro del lock que comparten el
   hilo del experimento (escribe) y el hilo UDP (lee), así que un Δ nunca es negativo.
+- **Reloj (30/11/2026):** `_HeaterMeter` cuenta con `time.monotonic()`, y el callback UDP
+  evalúa `on_s(now)` con el mismo instante monótono de la recepción (no con el sello de
+  pared `t_rx` de `ClientUDP`, que solo alimenta `t_s`). Con `time.time()` un salto de NTP
+  podía romper el "Δ nunca negativo" de arriba.
 - **Invariante:** toda escritura del heater va por `self.pin_heating` (el medidor).
   Escribir un `GPIOPin` crudo encendería el heater sin que la columna lo vea.
 

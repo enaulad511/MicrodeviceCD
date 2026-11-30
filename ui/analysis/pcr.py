@@ -1283,14 +1283,25 @@ class PcrAnalysisFrame(ttk.Frame):
 
     @staticmethod
     def _read_photo_rows(rows):
-        """Columna `photodetector` (por nombre) de la hoja homónima, una fila por ciclo."""
+        """Columna `photodetector` (por nombre) de la hoja homónima, una fila por ciclo.
+
+        Una fila con la celda vacía (lectura fallida: PcrFrame deja el delta en blanco)
+        da NaN en su posición, para no recorrer los números de ciclo; las filas
+        totalmente vacías se saltan."""
         header = [h.strip() for h in rows[0]] if rows else []
         col = header.index("photodetector") if "photodetector" in header else 0
         vals = []
         for row in rows[1:]:
+            if not any(c.strip() for c in row):
+                continue
+            # read_sheets_text recorta las celdas vacías del final: IndexError = vacía.
+            text = row[col].strip() if col < len(row) else ""
+            if text == "":
+                vals.append(float("nan"))
+                continue
             try:
-                vals.append(float(row[col]))
-            except (ValueError, TypeError, IndexError):
+                vals.append(float(text))
+            except (ValueError, TypeError):
                 continue
         return vals
 
@@ -1397,7 +1408,11 @@ class PcrAnalysisFrame(ttk.Frame):
                     [exp.name, i, v, t2[k] if k < n2 else None, tm[k] if k < nt else None]
                 )
             n_samples += exp.temps.size
-            photo.extend([exp.name, i, v] for i, v in enumerate(exp.photo.tolist()))
+            # NaN = lectura fallida del ciclo: celda vacía (no el texto "nan"); el import
+            # la devuelve como NaN en la misma posición.
+            photo.extend(
+                [exp.name, i, None if v != v else v] for i, v in enumerate(exp.photo.tolist())
+            )
             segments.extend([exp.name, seg.ia, seg.ib] for seg in exp.segments)
 
         rates: list[list] = [
@@ -1586,9 +1601,11 @@ class PcrAnalysisFrame(ttk.Frame):
         for row in rows:
             name = cell(row, col, "experiment")
             i, v = num(cell(row, col, "i")), num(cell(row, col, "value"))
-            if name and i is not None and v is not None:
+            if name and i is not None:
                 entry(name)
-                photos.setdefault(name, []).append((int(i), v))
+                # Valor vacío = ciclo sin dato: NaN en su posición (no se salta, o los
+                # ciclos siguientes se recorrerían un lugar).
+                photos.setdefault(name, []).append((int(i), float("nan") if v is None else v))
         for name, recs in photos.items():
             data[name]["photo"] = [v for _i, v in sorted(recs)]
 
@@ -1662,9 +1679,15 @@ class PcrAnalysisFrame(ttk.Frame):
                     pass
             elif rec == "photo":
                 try:
-                    photos[name][int(float(cell(row, "i")))] = float(cell(row, "value"))
+                    k = int(float(cell(row, "i")))
                 except (ValueError, TypeError):
-                    pass
+                    continue
+                try:
+                    photos[name][k] = float(cell(row, "value"))
+                except (ValueError, TypeError):
+                    # Valor vacío = ciclo sin dato: NaN en su posición, no se salta.
+                    if cell(row, "value").strip() == "":
+                        photos[name][k] = float("nan")
             elif rec == "segment":
                 try:
                     segs[name].append((int(float(cell(row, "a"))), int(float(cell(row, "b")))))

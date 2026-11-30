@@ -92,7 +92,9 @@ cambiaron el import:
 - [ui/DiscFrame.py](../ui/DiscFrame.py) `callback_spin` — import lazy
   `from Drivers.DriverStepperSys import DriverStepperSys, spinMotorRPM_ramped`.
 - [ui/PcrFrame.py](../ui/PcrFrame.py) `_run_cycle` y `experiment_pcr` — ídem
-  (se quitó el import a nivel de módulo `from ui.DiscFrame import …`).
+  (se quitó el import a nivel de módulo `from ui.DiscFrame import …`). Desde el 30/11/2026
+  las dos llamadas pasan por `PCRFrame._spin_motor`, que marca `_motor_busy` para las redes de
+  seguridad del Stop ([pcr_fin_corrida.md](pcr_fin_corrida.md) §3.2).
 - [ui/QuickControlFrame.py](../ui/QuickControlFrame.py)
   `callback_motor_start` — usa la función del driver en vez de
   `disc.spinMotorRPM_ramped` (los globales `drv`/`thread_motor`/`thread_lock`

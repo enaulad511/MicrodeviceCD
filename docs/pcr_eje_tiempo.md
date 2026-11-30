@@ -32,14 +32,19 @@ Consecuencias de tratar `ts_pcr` como cadencia:
 ## 2. La solución: el timestamp ya estaba ahí
 
 `ClientUDP` estampa el instante de recepción y lo entrega en cada callback como
-`temps_list[3]`. Solo se usaba para el control de vejez del PID (`self.temp_ts`); nadie
-lo acumulaba. Ahora se acumula en `self.data_time` como **segundos relativos** al inicio
+`temps_list[3]`. Solo se usaba para el control de vejez del PID (`self.temp_ts`; hoy ese
+atributo toma su propio instante monótono, ver abajo); nadie lo acumulaba. Ahora se acumula en `self.data_time` como **segundos relativos** al inicio
 de la corrida, en lockstep con las dos curvas de temperatura.
 
-**No se usa `self.temp_ts` para esto.** Cuando el sensor primario falla,
-`update_displayed_temperature` fija `temp_ts = 0.8` como centinela de "lectura
-antiquísima" para que el PID desconfíe; usarlo como eje mandaría ese punto a 1970. El
-eje sale siempre de `temps_list[3]`, exista o no lectura válida.
+**No se usa `self.temp_ts` para esto.** Desde el 30/11/2026 `temp_ts` es un instante del
+reloj **monótono** (no una hora de pared) y solo se mueve con lecturas válidas del
+primario: con el primario caído se queda en la última lectura buena
+([pcr_temperature_control.md](pcr_temperature_control.md) §10.1–§10.2). Hasta el 29/11/2026,
+`update_displayed_temperature` lo fijaba a 0.8 como centinela de "lectura antiquísima" para
+que el PID desconfiara; usarlo como eje habría mandado ese punto a 1970. Con cualquiera de
+las dos semánticas el eje no puede salir de `temp_ts`: sale siempre de `temps_list[3]` (el
+sello de pared de `ClientUDP`, la misma base que `start_pcr_time`), exista o no lectura
+válida.
 
 ## 3. Origen único del tiempo (era una carrera real)
 

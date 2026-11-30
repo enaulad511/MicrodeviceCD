@@ -28,6 +28,7 @@ los defaults del repo.
 | 16 | **`h_denat` no aprende si el modelo queda muy bajo:** R2 se quedó ~1 °C abajo los 120 s, con error 0.93 > 0.75 °C | media | no | **abierto,** propuesta sin implementar: umbral asimétrico ([doc §12.4](pcr_control_adaptativo.md)) |
 | 17 | **Validez del IR:** el usuario duda por ruido inducido en los cables (04/11). Sin firma de ruido en los datos, pero su nivel cambia con cada parada y por cámara, y `read16` no comprueba el PEC | media | no | **abierto:** su nivel no se usa como evidencia. `t_amb` ya se guarda (04/11, falta verlo en una corrida). Por hacer: PEC en la lectura con contador y prueba en frío. Afecta a la migración del PID ([ir_vs_termopar.md §8](ir_vs_termopar.md)) |
 | 18 | **El reloj del *hold* contaba el acercamiento** (usuario, 06/11): en Newn4, 27 de 35 *holds* de high entraron a más de 1 °C del setpoint, y la denaturación a −4/−6 °C | media | no | **hecho en código (06/11),** falta validarlo en el equipo: el reloj arranca a ±`hold_arm_c` 1 °C (solo adaptativo; [doc §13](pcr_control_adaptativo.md)) |
+| 19 | **Correcciones de control del 30/11** (15 hallazgos de la revisión de `PcrFrame.py`: reloj monótono, `temp_ts` solo con lecturas válidas, PWM sin redondeo, `break_if_below`, fronteras de Stop, fluorescencia, `pid_changes`, red del reloj adaptativo). El PWM cambia el duty bajo de **ambos** modos, y `break_if_below`/heater apagado el camino clásico en casos de borde | **alta** | no | **hecho en código (30/11),** falta validarlo en el equipo; **conviene un A/B**, y el modo `classic` del banco ya debe diferir de HEAD ([§12](#12-validación-en-el-equipo-de-las-correcciones-del-30112026)) |
 
 ## 0. Qué revisar en cuanto llegue el `settings.json` del Pi
 
@@ -72,7 +73,7 @@ una temperatura cada ~0.3 s, de forma regular. El *mirror* del firmware del disc
 declara `sample_ms = 80`, y [pcr_eje_tiempo.md](pcr_eje_tiempo.md) documenta 0.08 s.
 
 **Código.** `temp_ts` es el instante de **recepción** de la última lectura válida
-([PcrFrame.py:1117](../ui/PcrFrame.py#L1117)), y el control apaga el heater cuando esa
+([PcrFrame.py:1117](../ui/PcrFrame.py#L1117); en el reloj monótono desde el 30/11/2026), y el control apaga el heater cuando esa
 lectura es más vieja que:
 
 - en los *holds*, `MAX_TEMP_AGE = ts` = `ts_pcr` = **0.1 s**
@@ -527,5 +528,55 @@ claves del equipo tienen exactamente su valor. **En el Pi esto no cambia nada** 
 corrupto o para desarrollo. Las 18 claves que el equipo aún no tiene se le sembrarán con
 estos valores tras el update.
 
+## 12. Validación en el equipo de las correcciones del 30/11/2026
+
+Quince hallazgos de la revisión de código de `ui/PcrFrame.py`, corregidos el 30/11/2026.
+**Verificados solo en simulación y banco en Windows; ninguno se ha corrido en el equipo.**
+Qué cambió y por qué: [pcr_temperature_control.md](pcr_temperature_control.md) §10 (índice),
+[pcr_fin_corrida.md](pcr_fin_corrida.md) §3.1–§3.2, [cambios_fluorescencia.md](cambios_fluorescencia.md) §4
+y [pcr_control_adaptativo.md](pcr_control_adaptativo.md) §14.
+
+**Por qué conviene un A/B y no solo mirar que funcione:**
+
+- **El PWM (§1 del doc de control) cambia el duty efectivo bajo en el clásico y en el
+  adaptativo.** Antes cada espera del PWM se redondeaba hacia arriba a múltiplos de
+  `WINDOW/10`; ahora el ON y el OFF son exactos. Las ganancias de los *holds* se afinaron con
+  el PWM redondeado, así que el efecto sobre los *holds* de duty bajo (low, ext a 50–65 °C) no
+  se conoce hasta correrlo.
+- **`break_if_below` y el apagado del heater (§3 y §6)** cambian el camino clásico en casos de
+  borde: un ciclo 1 que llega a high más de 0.5 °C abajo ahora hace la rampa completa, y las
+  salidas tempranas del PI dejan el heater apagado.
+- El reloj monótono, el orden de publicación de `temp_ts` y las fronteras de Stop no deberían
+  mover el control en régimen.
+- **Banco:** el modo `classic` de `files_test/ajuste_21oct/test_adaptive_nov.py`, que afirma
+  `classic == HEAD`, **ya debe diferir** (PWM, `break_if_below`, heater apagado): no es una
+  regresión. Los bancos que sustituyen el módulo `time` de `ui.PcrFrame` por un reloj de dos
+  métodos necesitan además `monotonic()`.
+- **Banco y PWM exacto:** el `Disc` de los bancos retrasa el heater **un lugar de la cola por
+  llamada a `step()`**, como si cada paso durara 5 ms. Con el PWM exacto el ON y el OFF
+  terminan con pasos más cortos (hasta 0.13 ms) que la cola aplica 5 ms, y el duty que ve el
+  disco sale en escalera (pin 0.103 → disco 0.196; pin 0.09 → 0.010). Con ese `Disc` el código
+  del 30/11 parece peor que HEAD (rápido: ext 0.86 → 0.29 en ±0.5, picos de ext hasta +8.9 °C),
+  pero es el banco: con un retardo por tiempo (idéntico al original cuando todos los pasos son de
+  5 ms) queda en 1.00/1.00 contra 0.90/0.86 de HEAD (bisección del 30/11, un cambio revertido por
+  copia). Antes de comparar con el banco, pasar su `Disc` a retardo por tiempo.
+
+Como el disco cambia en cada experimento (punto 12 de la tabla), comparar tendencias, no
+números.
+
+- [ ] Una corrida clásica y una adaptativa con la receta de una corrida anterior al 30/11:
+      duty de los *holds* de low y ext (`heater_on_s`), fracción en ±1 °C y sobreimpulso.
+- [ ] Sin ediciones a media corrida, la fila `pid_changes` de la hoja `metadata` dice `none` y
+      la consola no imprime `PID … changed mid-run`. Editando una ganancia de la fase actual
+      durante una corrida corta, aparece con el ciclo y el cambio.
+- [ ] Ciclo 1 de high: si el *hold* de denaturación termina a más de 0.5 °C del setpoint,
+      la consola imprime `… → full ramp`.
+- [ ] (Opcional) Una lectura fallida del primario no apaga el heater en el acto; se apaga
+      cuando la edad de la última lectura válida pasa del umbral de frescura.
+- [ ] Las listas de cada tema: Stop y motor
+      ([pcr_fin_corrida.md](pcr_fin_corrida.md) §7), fluorescencia
+      ([cambios_fluorescencia.md](cambios_fluorescencia.md), *Pendiente de verificar*) y reloj del
+      *hold* adaptativo ([pcr_control_adaptativo.md](pcr_control_adaptativo.md) §14).
+
 __author__ = "Edisson A. Naula"
-__date__ = "$ 04/11/2026 $"
+__date__ = "$ 30/11/2026 $"

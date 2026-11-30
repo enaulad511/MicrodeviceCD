@@ -85,8 +85,23 @@ PCR_TEMP_DEAD_S = 10.0
 # PCR_STOP_FORCE_S (colgado en una espera), la UI fuerza el apagado del hardware. Si
 # tras PCR_STOP_GIVEUP_S sigue vivo, la UI se restaura igual (Start sigue bloqueado
 # mientras viva). Cubre de sobra la reacción al Stop + el guardado (~3 s en el Pi).
+# Si el Stop cae con el motor girando (spinMotorRPM_ramped frena en rampa y vuelve a cero
+# antes de retornar), ambos plazos se alargan en _motor_stop_budget_s: ese hilo no está
+# colgado y forzar el teardown cerraría la UART a media rampa.
 PCR_STOP_FORCE_S = 3.0
 PCR_STOP_GIVEUP_S = 30.0
+# Espera de go_zero en spinMotorRPM_ramped (Drivers/DriverStepperSys.py): el homing del Pico
+# expira a los 5 s, pero el host espera hasta 15 s por telemetría.
+PCR_MOTOR_HOMING_WAIT_S = 15.0
+
+
+def _motor_stop_budget_s(rpm, accel):
+    """Cota de lo que tarda spinMotorRPM_ramped en volver tras pedirle parar: frenado en
+    rampa (|rpm|/accel + 0.5 s, rpm topado a 900 como en las llamadas) + espera de go_zero
+    + margen. Mientras el motor frena y vuelve a cero el hilo no está colgado."""
+    rpm = min(abs(rpm), 900.0)
+    decel = rpm / accel + 0.5 if accel > 0 else 0.0
+    return decel + PCR_MOTOR_HOMING_WAIT_S + 2.0
 
 
 def _read_temp_dead_s():
@@ -150,6 +165,7 @@ PCR_MAX_FAILED_CYCLES = 3  # max_failed_cycles: consecutivos con timeout → abo
 # Pausa de los lazos de espera que antes giraban sin dormir. La temperatura llega
 # cada ~80 ms, así que 10 ms no cambian la reacción y liberan el núcleo.
 PCR_POLL_S = 0.01
+PCR_REACH_TOL_C = 0.5  # tolerancia de llegada de las rampas clásicas y del salto por break_if_below
 
 
 # Frescura de la temperatura RELATIVA A LA CADENCIA MEDIDA: una lectura sigue
@@ -569,7 +585,7 @@ class _HeaterMeter:
         with self._lock:
             # El instante se toma dentro del lock: así on_s es monótono aunque el
             # hilo se duerma entre la escritura del pin y la contabilidad.
-            now = time.time()
+            now = time.monotonic()
             if value and self._on_since is None:
                 self._on_since = now
             elif not value and self._on_since is not None:
@@ -577,7 +593,7 @@ class _HeaterMeter:
                 self._on_since = None
 
     def on_s(self, t: float) -> float:
-        """Segundos encendido acumulados hasta el instante t (time.time())."""
+        """Segundos encendido acumulados hasta el instante t (time.monotonic())."""
         with self._lock:
             if self._on_since is None:
                 return self._acc_s
@@ -598,7 +614,9 @@ class PCRFrame(ttk.Frame):
         self.pin_heating: "_HeaterMeter | None" = None
         self.pin_pcr = None
         self.temp = 0.0
-        self.temp_ts = time.time()
+        # Instante (time.monotonic()) de la última lectura VÁLIDA del primario: solo
+        # se mueve con lecturas válidas, así que la edad crece desde la última buena.
+        self.temp_ts = time.monotonic()
         # Últimas tres temperaturas crudas del disco por índice del payload UDP
         # (0=IR amb, 1=IR obj, 2=termocupla). El primario y el secundario del par
         # se muestran suavizados en el label; IR Ambient se muestra crudo (solo
@@ -653,6 +671,11 @@ class PCRFrame(ttk.Frame):
         self._adapt_coast: dict = {}  # rampa (high, ext, denat) → calor en vuelo (°C)
         self._adapt_denat_sp: "float | None" = None  # setpoint del h_denat aprendido
         self._adapt_ramp_expired = False  # la última rampa venció: el hold siguiente suelta el freno
+        self._adapt_cool_expired = False  # el cooling venció: el reloj del hold arranca de inmediato
+        # Cambios de ganancias PID a mitad de corrida (se releen de settings.json en cada
+        # fase): (ciclo, fase, t_s, "KP a->b, ...") y los últimos parámetros usados por fase.
+        self.pid_changes: list = []
+        self._pid_used: dict = {}
         self._rx_dts: deque = deque(maxlen=PCR_CADENCE_WIN)
         self._last_good_rx: "float | None" = None
         self.fresh_age_s = 0.0
@@ -669,17 +692,17 @@ class PCRFrame(ttk.Frame):
         self.last_display = time.time()
         self.start_pcr_time = time.time()
         self.cycles_complete = 0
-        self.start_cycle_time = time.time()
-        self.time_end_cycle = time.time()
+        self.start_cycle_time = time.monotonic()
+        self.time_end_cycle = time.monotonic()
         self.total_cycles = 0
         self.teorical_time_pcr = 0.0
         self.last_cycle_duration = 0.0
         self.avg_cycle_duration = 0.0
         self.ext_time_final = 0.0
-        # Marca del arranque de la extensión final (0.0 = aún no empieza; el reloj
-        # de pared nunca es 0). La estimación la usa para contar hacia abajo el
-        # segmento final en vez de caer al tiempo teórico ya agotado por el error
-        # acumulado entre ciclos.
+        # Marca (time.monotonic()) del arranque de la extensión final (0.0 = aún no
+        # empieza; el reloj monótono nunca es 0). La estimación la usa para contar
+        # hacia abajo el segmento final en vez de caer al tiempo teórico ya agotado
+        # por el error acumulado entre ciclos.
         self.start_final_ext_time = 0.0
         self.stop_event_motor: "threading.Event | None" = None
         self.stop_udp_listenner: "threading.Event | None" = None
@@ -718,6 +741,11 @@ class PCRFrame(ttk.Frame):
         self._stop_requested_at = 0.0
         self._stop_reason = ""
         self._stop_forced = False
+        # Motor frenando/volviendo a cero al pedir el Stop (ver _spin_motor): alarga los
+        # plazos de la red de seguridad por _motor_budget_s (cota de _motor_stop_budget_s).
+        self._motor_busy = False
+        self._motor_budget_s = 0.0
+        self._stop_motor_grace_s = 0.0
         self._photo_plotted_n = 0
         # Tick pendiente de _ui_poll_loop (se cancela al cerrar la app).
         self._poll_after_id: "str | None" = None
@@ -1409,7 +1437,9 @@ class PCRFrame(ttk.Frame):
         # Se leen dos canales: el primario (temp_source_idx, regula el PID) y el
         # secundario del par (complemento). Ausente (None) → se sostiene el último
         # valor; el primario además marca temp_source_bad para avisar.
-        now = time.time()
+        # Reloj monótono (el mismo de _HeaterMeter y de los lazos): sello de recepción
+        # de esta lectura, para frescura y watchdog. El eje de datos usa t_rx (pared).
+        now = time.monotonic()
 
         def _valid(i):
             # float válido del canal i, o None. Al ser válido, registra el
@@ -1427,14 +1457,13 @@ class PCRFrame(ttk.Frame):
         p_idx = self.temp_source_idx
         p_val = _valid(p_idx)
         if p_val is None:
+            # Primario caído: temp_ts NO se toca, la edad crece desde la última lectura
+            # válida y fresh_age_s decide (docs/pcr_temperature_control.md §9).
             lf = self.temp
-            self.temp_ts = 0.8
             self.temp_source_bad = True
         else:
             lf = p_val
-            self.temp_ts = temps_list[3]
             self.temp_source_bad = False
-            self._note_rx(temps_list[3])
 
         # Secundario: float válido o sostener último valor (seed 20°, solo aparece
         # si nunca llegó lectura de ese canal).
@@ -1453,13 +1482,17 @@ class PCRFrame(ttk.Frame):
         alpha = 0.3
         self.temp = alpha * lf + (1 - alpha) * self.temp
         self.temp_secondary = alpha * s_lf + (1 - alpha) * self.temp_secondary
+        if p_val is not None:
+            # Sello DESPUÉS de la temperatura: un lector que lee temp_ts primero y
+            # self.temp después nunca empareja un sello nuevo con una temperatura vieja.
+            self.temp_ts = now
+            self._note_rx(now)
         # Anexados alineados por índice (misma longitud): primario, secundario y
         # el instante de recepción del datagrama.
         #
-        # El tiempo sale de temps_list[3] —que estampa ClientUDP al recibir— y NO
-        # de self.temp_ts: cuando el sensor primario falla, temp_ts se fija arriba
-        # en 0.8 como centinela de "lectura antiquísima" para que el PID desconfíe,
-        # y usarlo aquí mandaría ese punto a 1970.
+        # El tiempo sale de temps_list[3] —el sello de pared que pone ClientUDP al
+        # recibir— y NO de self.temp_ts: éste es monótono y solo se mueve con lecturas
+        # válidas del primario, así que no sirve como eje de tiempo de los datos.
         try:
             t_rx = float(temps_list[3])
         except (IndexError, TypeError, ValueError):
@@ -1473,7 +1506,7 @@ class PCRFrame(ttk.Frame):
         self.data_phase.append(self.phase_code)
         heater = self.pin_heating
         if heater is not None:
-            heater_on = heater.on_s(t_rx)
+            heater_on = heater.on_s(now)  # mismo reloj (monótono) que _HeaterMeter
         else:
             # Sin pin (antes de armarlo o tras el teardown) el heater está apagado:
             # el acumulado no cambia.
@@ -1489,7 +1522,8 @@ class PCRFrame(ttk.Frame):
         self.data_t_amb.append(t_amb)
 
     def _note_rx(self, rx_ts):
-        """Actualiza el umbral de frescura con los huecos reales entre lecturas válidas.
+        """Actualiza el umbral de frescura con los huecos reales entre lecturas válidas
+        (rx_ts: instante de recepción, reloj monótono).
 
         Percentil alto (p90) de los últimos PCR_CADENCE_WIN huecos, no mediana: si
         las lecturas llegan en ráfagas, la mediana es el espaciado dentro de la
@@ -1546,7 +1580,7 @@ class PCRFrame(ttk.Frame):
             self._chan_last_good[self.temp_source_idx],
             self._chan_last_good[self._secondary_idx()],
         )
-        if time.time() - last_fresh > self.temp_dead_s:
+        if time.monotonic() - last_fresh > self.temp_dead_s:
             self._temp_abort_triggered = True
             self._enter_phase("aborted_sensors")
             print(
@@ -1599,6 +1633,10 @@ class PCRFrame(ttk.Frame):
             timeout_note = (
                 f"  ⚠ {len(self.phase_timeouts)} phase timeout(s), last: {code} (cycle {cyc})"
             )
+        # Lecturas de fluorescencia sin dato (todas las muestras de una ventana fallaron).
+        n_bad = sum(1 for v in self.data_photodetector if v is None)
+        if n_bad:
+            timeout_note += f"  ⚠ {n_bad} fluorescence read(s) failed"
         # Reconstruir el status completo cada tick: este loop es el único escritor
         # de svar_status durante la corrida, así que no hace falta leer/partir el
         # valor previo. El patrón anterior (get().split("\n") + parchar índices)
@@ -1658,7 +1696,7 @@ class PCRFrame(ttk.Frame):
 
         cycles_left = max(0, self.total_cycles - self.cycles_complete)
         if cycles_left > 0:
-            elapsed_current = max(0.0, time.time() - self.start_cycle_time)
+            elapsed_current = max(0.0, time.monotonic() - self.start_cycle_time)
             remaining = (
                 self.avg_cycle_duration * cycles_left
                 - elapsed_current
@@ -1678,7 +1716,7 @@ class PCRFrame(ttk.Frame):
             # del segmento; ahí se muestra el total sin descontar.
             total_final = max(0.0, self.ext_time_final) + self.fluor_cfg["total_s"]
             if self.start_final_ext_time > 0.0:
-                remaining = total_final - (time.time() - self.start_final_ext_time)
+                remaining = total_final - (time.monotonic() - self.start_final_ext_time)
             else:
                 remaining = total_final
         return max(0.0, remaining)
@@ -1816,13 +1854,17 @@ class PCRFrame(ttk.Frame):
         if n == 0:
             return
         x = list(range(1, n + 1))
-        y = list(self.data_photodetector)
+        # None = lectura fallida (ver _read_fluorescence): hueco en la curva (NaN).
+        vals = self.data_photodetector[:n]
+        y = [float("nan") if v is None else v for v in vals]
         self.line_photo.set_xdata(x)
         self.line_photo.set_ydata(y)
         self.ax_photo.set_xlim(0.5, max(n + 0.5, 1.5))
-        ymin, ymax = min(y), max(y)
-        margin = max(0.0001, (ymax - ymin) * 0.1)
-        self.ax_photo.set_ylim(ymin - margin, ymax + margin)
+        valid = [v for v in vals if v is not None]
+        if valid:
+            ymin, ymax = min(valid), max(valid)
+            margin = max(0.0001, (ymax - ymin) * 0.1)
+            self.ax_photo.set_ylim(ymin - margin, ymax + margin)
         self.canvas.draw_idle()
 
     def _cadence_meta(self):
@@ -1875,14 +1917,25 @@ class PCRFrame(ttk.Frame):
             ("fresh", f"x{fc['factor']:g} cap {fc['cap_s']:g}s eff {self.fresh_age_s:.3f}s"),
         ]
 
+    def _pid_changes_meta(self):
+        """Ediciones de ganancias PID hechas a mitad de corrida, para la metadata:
+        "c<ciclo> <fase> t<s>s <KP a->b, ...>" separadas por "|", o "none". La hoja
+        settings es la config al arrancar; esto dice cuándo dejó de valer."""
+        return (
+            "|".join(f"c{c} {phase} t{t:g}s {diff}" for c, phase, t, diff in self.pid_changes)
+            or "none"
+        )
+
     def _run_meta(self):
         """Metadata completa de la corrida: receta/config (fijada al arrancar) +
-        lo medido al final (cómo terminó, cadencia, timeouts, frescura, adaptativo)."""
+        lo medido al final (cómo terminó, cadencia, timeouts, cambios de PID,
+        frescura, adaptativo)."""
         return (
             list(self.meta_pairs)
             + [("end", self._run_end)]
             + self._cadence_meta()
             + self._timeouts_meta()
+            + [("pid_changes", self._pid_changes_meta())]
             + [("adaptive", self._adaptive_summary())]
         )
 
@@ -2078,6 +2131,9 @@ class PCRFrame(ttk.Frame):
         self._stop_requested_at = 0.0
         self._stop_reason = ""
         self._stop_forced = False
+        self._motor_busy = False
+        self._motor_budget_s = 0.0
+        self._stop_motor_grace_s = 0.0
         self._photo_plotted_n = 0
         # Eventos nuevos en cada corrida: un aborto (watchdog, timeouts) los deja
         # activados y la corrida siguiente los heredaba, con lo que paraba al arrancar.
@@ -2123,12 +2179,12 @@ class PCRFrame(ttk.Frame):
     ):
         MAX_TEMP_AGE = ts  # si es más vieja → no confiar (piso; ver _note_rx)
         integral = 0.0
-        start_time = time.time()
-        while time.time() - start_time <= time_hold and not stop_func.is_set():
+        start_time = time.monotonic()
+        while time.monotonic() - start_time <= time_hold and not stop_func.is_set():
             # Verificar edad de la temperatura contra el umbral efectivo: el piso
             # absoluto o 1.5× la cadencia medida, lo mayor (se relee cada vuelta:
             # la cadencia puede cambiar a mitad del hold).
-            temp_age = time.time() - self.temp_ts
+            temp_age = time.monotonic() - self.temp_ts
             if temp_age > max(MAX_TEMP_AGE, self.fresh_age_s):
                 # Temperatura vieja → apagar por seguridad
                 pin_heating.write(False)
@@ -2148,26 +2204,39 @@ class PCRFrame(ttk.Frame):
             power = max(0.0, min(1.0, power))
             on_time = power * WINDOW
             off_time = WINDOW - on_time
+            # El ON/OFF ya no se redondea a múltiplos de WINDOW/10 (inflaba los duty
+            # chicos: 0.02 → 9 %): la última espera se acorta a lo que queda.
             if on_time > 0:
                 pin_heating.write(True)
-                end_on = time.time() + on_time
-                while time.time() < end_on:
-                    if stop_func.is_set():
+                end_on = time.monotonic() + on_time
+                while not stop_func.is_set():
+                    rem = end_on - time.monotonic()
+                    if rem <= 0:
                         break
-                    time.sleep(WINDOW / 10)
+                    time.sleep(min(WINDOW / 10, rem))
             pin_heating.write(False)
             # Tiempo OFF (permite disipar energía)
-            end_off = time.time() + off_time
-            while time.time() < end_off:
-                if stop_func.is_set():
+            end_off = time.monotonic() + off_time
+            while not stop_func.is_set():
+                rem = end_off - time.monotonic()
+                if rem <= 0:
                     break
-                time.sleep(WINDOW / 10)
+                time.sleep(min(WINDOW / 10, rem))
 
     def _load_phase_pid(self, phase, ts):
         # Lee parámetros de la fase desde settings.json en cada llamada,
         # para que ediciones de ganancias durante el experimento tomen efecto.
+        # Si cambian respecto a lo usado antes en esta corrida, queda registrado
+        # (metadata pid_changes): la hoja settings es la config al arrancar.
         settings = read_settings_from_file()
         pid = settings.get("pidControllerRPM", {})
+        params = self._pid_params(pid, phase, ts)
+        self._note_pid_change(phase, params, ts)
+        return params
+
+    @staticmethod
+    def _pid_params(pid, phase, ts):
+        """Parámetros de una fase desde el dict pidControllerRPM (con sus defaults)."""
         return {
             "KP": pid.get(f"KP_{phase}", 0.15),
             "KI": pid.get(f"KI_{phase}", 0.5),
@@ -2184,6 +2253,30 @@ class PCRFrame(ttk.Frame):
             "FF_FRAC": pid.get(f"ff_frac_{phase}", 0.0),
         }
 
+    def _note_pid_change(self, phase, params, ts):
+        """Anota una edición de ganancias a mitad de corrida (hilo del experimento).
+
+        Compara con lo usado la vez anterior en esta fase o, la primera vez, con lo que
+        la hoja settings registró al arrancar. Siempre deja `params` como lo usado.
+        """
+        prev = self._pid_used.get(phase)
+        if prev is None:
+            start_pid = (self.run_settings or {}).get("pidControllerRPM", {})
+            prev = self._pid_params(start_pid, phase, ts)
+        self._pid_used[phase] = params
+
+        def _fmt(v):
+            return f"{v:g}" if isinstance(v, (int, float)) and not isinstance(v, bool) else str(v)
+
+        diff = ", ".join(
+            f"{k} {_fmt(prev.get(k))}->{_fmt(v)}" for k, v in params.items() if prev.get(k) != v
+        )
+        if not diff:
+            return
+        t_s = round(time.time() - self.start_pcr_time, 1)  # eje de datos (pared)
+        self.pid_changes.append((self.cycle_current, phase, t_s, diff))
+        print(f"PID {phase} changed mid-run (cycle {self.cycle_current}): {diff}")
+
     def _phase_deadline(self, est_s):
         """(t_inicio, deadline, límite) de una fase que espera una temperatura.
 
@@ -2191,7 +2284,7 @@ class PCRFrame(ttk.Frame):
         desactivada y deadline es None (la fase espera sin límite, como antes).
         """
         cfg = self.timeout_cfg
-        t0 = time.time()
+        t0 = time.monotonic()
         if cfg["factor"] <= 0:
             return t0, None, None
         limit = max(cfg["floor_s"], cfg["factor"] * est_s)
@@ -2199,7 +2292,7 @@ class PCRFrame(ttk.Frame):
 
     def _record_timeout(self, code, t0, limit, target):
         """Registra una fase abandonada; el ciclo en curso cuenta como fallido."""
-        elapsed = time.time() - t0
+        elapsed = time.monotonic() - t0
         self.phase_timeouts.append((self.cycle_current, code, elapsed, limit, self.temp, target))
         self._cycle_timeouts.append(code)
         print(
@@ -2216,6 +2309,16 @@ class PCRFrame(ttk.Frame):
         durante su propio tiempo.
         """
         self._enter_phase(code)
+        self._adapt_cool_expired = False  # una rampa tiene su propio desenlace (_adapt_ramp_expired)
+        # break_if_below solo vale si de verdad llegamos calientes: si la fase anterior
+        # se abandonó y el disco quedó por debajo del setpoint, hay que hacer la rampa
+        # completa (antes salía de inmediato y el hold calentaba solo).
+        if break_if_below and self.temp < setpoint - PCR_REACH_TOL_C:
+            print(
+                f"{code}: {self.temp:.1f} °C is more than {PCR_REACH_TOL_C:g} °C below "
+                f"{setpoint} °C → full ramp"
+            )
+            break_if_below = False
         est = abs(setpoint - self.temp) * self.timeout_cfg["s_per_c"]
         t0, deadline, limit = self._phase_deadline(est)
         if self.adapt_cfg["enabled"]:
@@ -2228,7 +2331,7 @@ class PCRFrame(ttk.Frame):
                 self._load_phase_pid(pid_phase, ts),
                 self.stop_udp_listenner,
                 break_if_below=break_if_below,
-                tolerance=0.5,
+                tolerance=PCR_REACH_TOL_C,
                 deadline=deadline,
             )
         if not reached:
@@ -2241,8 +2344,9 @@ class PCRFrame(ttk.Frame):
     ):
         # Rampa PI hacia setpoint con anti-windup y descarte de temperatura vieja.
         # El heater debe estar pre-armado por el caller; este método modula on/off.
-        # deadline (time.time() absoluto, None = sin límite): si vence, apaga el
-        # heater y devuelve False. True en cualquier otro final (llegó o stop).
+        # deadline (time.monotonic() absoluto, None = sin límite): si vence, apaga el
+        # heater y devuelve False. True en cualquier otro final (llegó, break_if_below o
+        # stop), siempre con el heater apagado.
         KP = params["KP"]
         KI = params["KI"]
         I_MAX = params["I_MAX"]
@@ -2266,10 +2370,10 @@ class PCRFrame(ttk.Frame):
         if FF_FRAC > 0.0 and not break_if_below:
             ceiling = setpoint * FF_FRAC
             while self.temp < ceiling and not stop_event.is_set():
-                if deadline is not None and time.time() > deadline:
+                if deadline is not None and time.monotonic() > deadline:
                     self.pin_heating.write(False)  # pyrefly: ignore
                     return False
-                age = time.time() - self.temp_ts
+                age = time.monotonic() - self.temp_ts
                 max_age = max(
                     _fuzzy_max_age(setpoint - self.temp, MAX_AGE_MIN, MAX_AGE_MAX),
                     self.fresh_age_s,
@@ -2284,12 +2388,12 @@ class PCRFrame(ttk.Frame):
 
         integral = 0.0
         while tolerance < abs(setpoint - self.temp) and not stop_event.is_set():
-            if deadline is not None and time.time() > deadline:
+            if deadline is not None and time.monotonic() > deadline:
                 self.pin_heating.write(False)  # pyrefly: ignore
                 return False
             if break_if_below and self.temp < setpoint:
                 break
-            age = time.time() - self.temp_ts
+            age = time.monotonic() - self.temp_ts
             error = setpoint - self.temp
             if age > max(_fuzzy_max_age(error, MAX_AGE_MIN, MAX_AGE_MAX), self.fresh_age_s):
                 # Temperatura vieja → no confiar
@@ -2310,6 +2414,9 @@ class PCRFrame(ttk.Frame):
                 time.sleep(on_time)
             self.pin_heating.write(False)  # pyrefly: ignore
             time.sleep(WINDOW - on_time)
+        # Salida limpia (llegó, break_if_below o stop): el heater queda apagado. El
+        # blast previo lo deja encendido y el caller solo lo pre-arma.
+        self.pin_heating.write(False)  # pyrefly: ignore
         return True
 
     def _pwm_window(self, power, window):
@@ -2319,15 +2426,23 @@ class PCRFrame(ttk.Frame):
         if pin is None or stop is None:
             return
         on_time = max(0.0, min(1.0, power)) * window
+        # El ON/OFF ya no se redondea a múltiplos de window/10 (inflaba los duty chicos:
+        # 0.02 → 9 %): la última espera se acorta a lo que queda.
         if on_time > 0:
             pin.write(True)
-            end_on = time.time() + on_time
-            while time.time() < end_on and not stop.is_set():
-                time.sleep(window / 10)
+            end_on = time.monotonic() + on_time
+            while not stop.is_set():
+                rem = end_on - time.monotonic()
+                if rem <= 0:
+                    break
+                time.sleep(min(window / 10, rem))
         pin.write(False)
-        end_off = time.time() + (window - on_time)
-        while time.time() < end_off and not stop.is_set():
-            time.sleep(window / 10)
+        end_off = time.monotonic() + (window - on_time)
+        while not stop.is_set():
+            rem = end_off - time.monotonic()
+            if rem <= 0:
+                break
+            time.sleep(min(window / 10, rem))
 
     def _adapt_bias_for(self, key, setpoint):
         """Duty de régimen de un hold: el aprendido en esta corrida o el modelo inicial.
@@ -2382,17 +2497,19 @@ class PCRFrame(ttk.Frame):
             return True  # como el clásico: venimos calientes del hold de denat
         params = self._load_phase_pid(pid_phase, ts)
         coast = self._adapt_coast_for(pid_phase)
-        t_full = time.time()
+        t_full = time.monotonic()
         seen: deque = deque()  # (temp_ts, temp) de las lecturas recientes, para la tasa
         max_rate = 0.0  # subida más rápida vista en la rampa (°C/s), para detectar saltos
         while not stop.is_set():
-            now = time.time()
+            now = time.monotonic()
             if deadline is not None and now > deadline:
                 pin.write(False)
                 return False
-            if not seen or seen[-1][0] != self.temp_ts:
-                seen.append((self.temp_ts, self.temp))
-                while self.temp_ts - seen[0][0] > PCR_ADAPT_RATE_WIN_S:
+            ts_now = self.temp_ts  # primero el sello y luego la temperatura (el callback publica al revés)
+            y_now = self.temp
+            if not seen or seen[-1][0] != ts_now:
+                seen.append((ts_now, y_now))
+                while len(seen) > 1 and ts_now - seen[0][0] > PCR_ADAPT_RATE_WIN_S:
                     seen.popleft()
             # Las lecturas llegan en ráfagas cada ~0.27 s y a ~10 °C/s cada una salta
             # ~3 °C: sin extrapolar, el corte llega una ráfaga tarde.
@@ -2400,34 +2517,41 @@ class PCRFrame(ttk.Frame):
             rate = (seen[-1][1] - seen[0][1]) / span if span >= PCR_ADAPT_RATE_MIN_SPAN_S else 0.0
             if span >= PCR_ADAPT_JUMP_SPAN_S:
                 max_rate = max(max_rate, rate)
-            y_est = self.temp + max(0.0, rate) * min(max(now - self.temp_ts, 0.0), 0.5)
+            y_est = y_now + max(0.0, rate) * min(max(now - ts_now, 0.0), 0.5)
             if y_est >= setpoint - coast:
                 break
             max_age = max(
-                _fuzzy_max_age(setpoint - self.temp, params["MAX_AGE_MIN"], params["MAX_AGE_MAX"]),
+                _fuzzy_max_age(setpoint - y_now, params["MAX_AGE_MIN"], params["MAX_AGE_MAX"]),
                 self.fresh_age_s,
             )
-            pin.write(now - self.temp_ts <= max_age)  # lectura vieja → apagado
+            pin.write(now - ts_now <= max_age)  # lectura vieja → apagado
             time.sleep(PCR_POLL_S)
-        full_s = time.time() - t_full
+        full_s = time.monotonic() - t_full
         y_cut = y_max = self.temp
-        t_cut = time.time()
+        t_cut = time.monotonic()
         bias = self._adapt_bias_for("h_" + pid_phase, setpoint)
-        recent: deque = deque()  # (t, temp) de la última PCR_ADAPT_RATE_WIN_S
+        # (temp_ts, temp) de lecturas DISTINTAS de la última PCR_ADAPT_RATE_WIN_S: la tasa
+        # sale de lecturas, no de muestras de reloj sobre un valor congelado. Un hueco UDP
+        # congela `recent` y la tasa conserva su último valor (no cae a 0 ni parece que
+        # la subida terminó); coast_window_s sigue acotando la fase.
+        recent: deque = deque()
         while not stop.is_set():
-            now = time.time()
+            now = time.monotonic()
             if deadline is not None and now > deadline:
                 pin.write(False)
                 return False
+            ts_now = self.temp_ts
             y = self.temp
             y_max = max(y_max, y)
-            recent.append((now, y))
-            while now - recent[0][0] > PCR_ADAPT_RATE_WIN_S:
-                recent.popleft()
-            rate = (y - recent[0][1]) / max(now - recent[0][0], 1e-3)
-            if now - recent[0][0] >= PCR_ADAPT_JUMP_SPAN_S:
+            if not recent or recent[-1][0] != ts_now:
+                recent.append((ts_now, y))
+                while len(recent) > 1 and ts_now - recent[0][0] > PCR_ADAPT_RATE_WIN_S:
+                    recent.popleft()
+            span = recent[-1][0] - recent[0][0]
+            rate = (recent[-1][1] - recent[0][1]) / span if span >= PCR_ADAPT_RATE_MIN_SPAN_S else None
+            if rate is not None and span >= PCR_ADAPT_JUMP_SPAN_S:
                 max_rate = max(max_rate, rate)
-            slow = now - t_cut >= PCR_ADAPT_RATE_WIN_S and rate < PCR_ADAPT_RISE_END_CPS
+            slow = now - t_cut >= PCR_ADAPT_RATE_WIN_S and rate is not None and rate < PCR_ADAPT_RISE_END_CPS
             if y_max - y >= PCR_ADAPT_PEAK_DROP_C or slow or now - t_cut >= cfg["coast_window_s"]:
                 break
             self._pwm_window(bias, cfg["hold_win"])
@@ -2465,8 +2589,12 @@ class PCRFrame(ttk.Frame):
         setpoint. Antes de eso el control es el mismo (el hold termina el acercamiento),
         pero la fase sigue siendo la anterior (rampa o cooling) y `code` se declara al
         arrancar el reloj. Arranca de inmediato si la rampa venció (no alargar un atasco)
-        y, como red, al vencer un plazo propio de acercamiento (_phase_deadline sobre el
-        error de entrada); ese plazo solo arranca el reloj, no es un timeout de fase.
+        o si venció el cooling que precede al hold (_adapt_cool_expired; éste NO suelta
+        hold_pmax, solo `released` lo hace) y, como red, al vencer un plazo propio de
+        acercamiento (_phase_deadline sobre el error de entrada, con la tasa de
+        enfriamiento si se entra por encima del setpoint; con los timeouts de fase
+        desactivados, piso phase_timeout_floor_s); ese plazo solo arranca el reloj, no es
+        un timeout de fase.
         """
         cfg = self.adapt_cfg
         pin = self.pin_heating
@@ -2475,25 +2603,33 @@ class PCRFrame(ttk.Frame):
             return
         bias = self._adapt_bias_for(key, setpoint)
         released, self._adapt_ramp_expired = self._adapt_ramp_expired, False
+        cool_expired, self._adapt_cool_expired = self._adapt_cool_expired, False
         release_above = self._adapt_coast_for(key[2:])
         if released:
             print(f"Adaptive {key}: ramp timed out → power cap released until {release_above:.1f} °C below setpoint")
+        if cool_expired:
+            print(f"Adaptive {key}: cooling timed out → hold clock started at once")
         window = cfg["hold_win"]
         arm_c = cfg["hold_arm_c"]
         integ = 0.0
-        t_entry = time.time()
-        _, arm_deadline, _ = self._phase_deadline(abs(setpoint - self.temp) * self.timeout_cfg["s_per_c"])
+        t_entry = time.monotonic()
+        # Entrando por encima del setpoint el acercamiento es un enfriamiento pasivo.
+        per_c = self.timeout_cfg["cool_s_per_c"] if self.temp > setpoint else self.timeout_cfg["s_per_c"]
+        _, arm_deadline, _ = self._phase_deadline(abs(setpoint - self.temp) * per_c)
+        if arm_deadline is None:
+            # Timeouts de fase desactivados (factor 0): la red del reloj sigue siendo finita.
+            arm_deadline = t_entry + self.timeout_cfg["floor_s"]
 
         def start_clock(now):
             if code:
                 self._enter_phase(code)
             return now
 
-        t0 = start_clock(t_entry) if arm_c <= 0 or released else None
+        t0 = start_clock(t_entry) if arm_c <= 0 or released or cool_expired else None
         mid: "tuple | None" = None  # (instante, heater_on_s) al pasar la mitad
         err_sum, err_n = 0.0, 0
         while not stop.is_set():
-            now = time.time()
+            now = time.monotonic()
             if t0 is None and arm_deadline is not None and now > arm_deadline:
                 print(f"Adaptive {key}: not within ±{arm_c:g} °C after {now - t_entry:.1f} s → hold clock started anyway")
                 t0 = start_clock(now)
@@ -2502,7 +2638,7 @@ class PCRFrame(ttk.Frame):
                     break
                 if mid is None and now >= t0 + duration / 2:
                     mid = (now, pin.on_s(now))
-            if now - self.temp_ts > max(ts, self.fresh_age_s):
+            if now - self.temp_ts > max(ts, self.fresh_age_s):  # la edad antes que self.temp
                 pin.write(False)  # temperatura vieja → apagar por seguridad
                 time.sleep(window / 2)
                 continue
@@ -2525,7 +2661,7 @@ class PCRFrame(ttk.Frame):
         pin.write(False)
         if mid is None or err_n == 0 or stop.is_set() or cfg["ff_learn"] <= 0:
             return
-        t_end = time.time()
+        t_end = time.monotonic()
         span = t_end - mid[0]
         mean_err = err_sum / err_n
         if span >= PCR_ADAPT_LEARN_MIN_S and abs(mean_err) <= PCR_ADAPT_LEARN_MAX_ERR_C:
@@ -2601,6 +2737,9 @@ class PCRFrame(ttk.Frame):
 
         # (t_rel, light_on, voltage) por muestra
         samples = []
+        # Errores de lectura del ADS (I2C: OSError de adafruit/busio), contados en un
+        # contenedor mutable porque sample_window es una función anidada.
+        read_errs: dict = {"n": 0, "last": None}
 
         def read_one():
             if use_diff:
@@ -2609,20 +2748,26 @@ class PCRFrame(ttk.Frame):
 
         def sample_window(duration, light_on, t0):
             # Muestrea durante `duration` segundos a ~sample_dt, paceando por
-            # tiempo transcurrido. Devuelve True si se abortó (stop).
-            t_end = time.time() + duration
-            while time.time() < t_end:
+            # tiempo transcurrido. Devuelve True si se abortó (stop). Una lectura que
+            # falla (OSError) se cuenta y se salta: no tira la corrida entera.
+            t_end = time.monotonic() + duration
+            while time.monotonic() < t_end:
                 if self.stop_udp_listenner is not None and self.stop_udp_listenner.is_set():
                     return True
-                t_iter = time.time()
-                v = read_one()
-                samples.append((t_iter - t0, light_on, v))
-                elapsed = time.time() - t_iter
+                t_iter = time.monotonic()
+                try:
+                    v = read_one()
+                except OSError as e:
+                    read_errs["n"] += 1
+                    read_errs["last"] = e
+                else:
+                    samples.append((t_iter - t0, light_on, v))
+                elapsed = time.monotonic() - t_iter
                 if elapsed < sample_dt:
                     time.sleep(sample_dt - elapsed)
             return False
 
-        t0 = time.time()
+        t0 = time.monotonic()
         try:
             self.pin_pcr.write(False)  # pyrefly: ignore
             aborted = sample_window(baseline_s, 0, t0)
@@ -2635,11 +2780,25 @@ class PCRFrame(ttk.Frame):
         finally:
             self.pin_pcr.write(False)  # pyrefly: ignore
 
+        if read_errs["n"]:
+            print(
+                f"Fluorescence: {read_errs['n']} ADS read error(s) (cycle {self.cycle_current}),"
+                f" last: {read_errs['last']}"
+            )
+        # Stop durante baseline o luz: el delta no existe. No se anexa NADA, para que
+        # data_photodetector, data_photodetector_series y data_photo_timeouts sigan en
+        # lockstep (un Stop en la ventana post no invalida el delta: ya está completo).
+        if aborted:
+            return None
+
         baseline_vals = [v for (_, light_on, v) in samples if light_on == 0 and _ < baseline_s]
         light_vals = [v for (_, light_on, v) in samples if light_on == 1]
-        mean_baseline = sum(baseline_vals) / len(baseline_vals) if baseline_vals else 0.0
-        mean_light = sum(light_vals) / len(light_vals) if light_vals else 0.0
-        delta = mean_light - mean_baseline
+        if baseline_vals and light_vals:
+            delta = sum(light_vals) / len(light_vals) - sum(baseline_vals) / len(baseline_vals)
+        else:
+            # Fallaron todas las muestras de una ventana: sin dato (celda vacía), no un 0.0
+            # inventado. La fila del ciclo se conserva.
+            delta = None
 
         # Acumulación (fuente única de verdad)
         self.data_photodetector.append(delta)
@@ -2648,6 +2807,33 @@ class PCRFrame(ttk.Frame):
         self.data_photo_timeouts.append("|".join(self._cycle_timeouts))
         # La gráfica la refresca _ui_poll_loop: este hilo no toca Tk.
         return delta
+
+    def _stopping(self):
+        """True si se pidió parar (Stop, cierre, watchdog o aborto)."""
+        stop = self.stop_udp_listenner
+        return stop is not None and stop.is_set()
+
+    def _spin_motor(self, direction, rpm, ts, acceleration, time_exp, stop_func):
+        """spinMotorRPM_ramped marcando _motor_busy: mientras frena y hace go_zero tras un
+        Stop, _check_stop_timeouts no fuerza el teardown (cerraría la UART a media rampa)."""
+        from Drivers.DriverStepperSys import spinMotorRPM_ramped
+
+        self._motor_busy = True
+        try:
+            spinMotorRPM_ramped(
+                direction,
+                rpm,
+                ts,
+                acceleration,
+                900.0,
+                True,
+                sistemaMotor,
+                time_exp,
+                stop_func=stop_func,
+                stop_event=self.stop_event_motor,
+            )
+        finally:
+            self._motor_busy = False
 
     def _run_cycle(
         self,
@@ -2665,12 +2851,9 @@ class PCRFrame(ttk.Frame):
         ads,
         denat_skipped=False,
     ):
-        global sistemaMotor
-        from Drivers.DriverStepperSys import spinMotorRPM_ramped
-
         if self.stop_udp_listenner is None:
             self.stop_udp_listenner = threading.Event()
-        self.start_cycle_time = time.time()
+        self.start_cycle_time = time.monotonic()
         # Columna cycle del CSV: 1-based, igual que photodetector_raw y que la
         # fila k del photodetector_data (lectura de fin del ciclo k).
         self.cycle_current = idx + 1
@@ -2678,10 +2861,12 @@ class PCRFrame(ttk.Frame):
         self._cycle_timeouts = []
 
         # Reach High temp: feed-forward a potencia plena hasta ff_frac_high*setpoint
-        # y luego PI (tolerancia 0.5). En el ciclo 0 (break_if_below) se omite el
-        # blast porque venimos del hold de denaturación ya en temperatura, salvo
-        # que la desnaturalización se haya omitido (denat_skipped): en ese caso
-        # arrancamos en frío y hay que alcanzar High de verdad.
+        # y luego PI (tolerancia PCR_REACH_TOL_C). En el ciclo 0 (break_if_below) se
+        # omite el blast porque venimos del hold de denaturación ya en temperatura,
+        # salvo que la desnaturalización se haya omitido (denat_skipped): en ese caso
+        # arrancamos en frío y hay que alcanzar High de verdad. Tampoco vale si la
+        # denaturación venció y el disco quedó más de PCR_REACH_TOL_C por debajo de
+        # High: _reach_phase descarta break_if_below y hace la rampa completa.
         if not _skip(time_high):
             self._reach_phase(
                 "high_ramp", high_temp, "high", ts, break_if_below=(idx == 0 and not denat_skipped)
@@ -2692,6 +2877,9 @@ class PCRFrame(ttk.Frame):
             self._hold_phase("h_high", high_temp, time_high, ts, "high_hold")
         else:
             print("Skipping High phase: time <= 0")
+        # Tras un Stop no se entra a la fase siguiente (el cooling borraba el stop del motor).
+        if self._stopping():
+            return
 
         # Cool down con giro del motor hacia la siguiente fase activa del ciclo.
         # Si Low se omite (time_low <= 0) se enfría hacia la extensión; si ambas
@@ -2711,23 +2899,24 @@ class PCRFrame(ttk.Frame):
             )
 
             def _expired():
-                return deadline is not None and time.time() > deadline
+                return deadline is not None and time.monotonic() > deadline
 
             self.stop_event_motor.clear()  # pyrefly: ignore
-            spinMotorRPM_ramped(
+            if self._stopping():
+                # Un Stop entre el chequeo de frontera y el clear no se pierde: se
+                # restituye el stop del motor (el clear lo había borrado).
+                self.stop_event_motor.set()  # pyrefly: ignore
+                return
+            self._spin_motor(
                 direction,
                 rpm,
                 ts,
                 acceleration,
-                900.0,
-                True,
-                sistemaMotor,
                 None,
-                stop_func=lambda: self.stop_udp_listenner.is_set()  # pyrefly: ignore
+                lambda: self.stop_udp_listenner.is_set()  # pyrefly: ignore
                 or self.temp <= cool_target
                 or self.temp < cool_target + self.cool_margin_c
                 or _expired(),
-                stop_event=self.stop_event_motor,
             )
 
             print(self.temp, "cool target....dis")
@@ -2739,8 +2928,12 @@ class PCRFrame(ttk.Frame):
                 time.sleep(PCR_POLL_S)
             if self.temp > cool_target + 0.5 and _expired():
                 self._record_timeout("cooling", t0, limit, cool_target)
+                # El hold siguiente (adaptativo) arranca su reloj de inmediato.
+                self._adapt_cool_expired = True
             else:
                 print(f"Temperature reached: {self.temp} °C")
+        if self._stopping():
+            return
 
         # Hold Low
         if not _skip(time_low):
@@ -2748,6 +2941,8 @@ class PCRFrame(ttk.Frame):
             self._hold_phase("h_low", low_temp, time_low, ts, "low_hold")
         else:
             print("Skipping Low phase: time <= 0")
+        if self._stopping():
+            return
 
         # Reach Ext temp (PI, tolerancia 0.5) + Hold Ext
         if not _skip(ext_time):
@@ -2763,6 +2958,8 @@ class PCRFrame(ttk.Frame):
             print(f"Hold ext complete, end of cycle {idx}")
         else:
             print("Skipping Extension phase: time <= 0")
+        if self._stopping():
+            return
 
         # Lectura de fluorescencia. La fase se declara ANTES de la espera previa:
         # esos pre_sleep_s ya no son hold (el lazo terminó y la temperatura
@@ -2772,7 +2969,11 @@ class PCRFrame(ttk.Frame):
         print("Reading fluorescence...")
         v_fluo = self._read_fluorescence(ads)
         print(f"fluorescence delta voltage: {v_fluo}")
-        self.time_end_cycle = time.time()
+        # Ciclo truncado por un Stop: no entra en las estadísticas (cycles_complete,
+        # duración media, ciclos fallidos).
+        if self._stopping():
+            return
+        self.time_end_cycle = time.monotonic()
         # Estadísticas para la estimación del tiempo restante
         self.last_cycle_duration = self.time_end_cycle - self.start_cycle_time
         self.cycles_complete = idx + 1
@@ -2882,8 +3083,10 @@ class PCRFrame(ttk.Frame):
         self.start_final_ext_time = 0.0
 
         settings = read_settings_from_file()
-        # Snapshot de la configuración con la que corre (hoja "settings" del xlsx):
-        # cada archivo dice con qué sintonización se midió.
+        # Snapshot de la configuración con la que arranca (hoja "settings" del xlsx):
+        # cada archivo dice con qué sintonización se empezó a medir. Las ganancias PID se
+        # releen en cada fase, así que una edición a mitad de corrida NO queda aquí: va a
+        # la fila de metadata pid_changes (_note_pid_change).
         self.run_settings = settings
         pidGains = settings.get("pidControllerRPM", {})
         try:
@@ -2898,7 +3101,8 @@ class PCRFrame(ttk.Frame):
         self.cool_margin_c = _cfg_num(pidGains, "cool_stop_margin_c", PCR_COOL_STOP_MARGIN_C)
         self.adapt_cfg = _adaptive_cfg(settings.get("pcr_adaptive", {}))
         self._adapt_bias, self._adapt_coast = {}, {}  # disco nuevo → se aprende de cero
-        self._adapt_denat_sp, self._adapt_ramp_expired = None, False
+        self.pid_changes, self._pid_used = [], {}  # ediciones de ganancias de esta corrida
+        self._adapt_denat_sp, self._adapt_ramp_expired, self._adapt_cool_expired = None, False, False
         # 0 no tiene sentido (abortaría si la primera lectura no llegó ya) → default.
         start_wait_s = (
             _cfg_num(pidGains, "temp_start_wait_s", PCR_TEMP_START_WAIT_S) or PCR_TEMP_START_WAIT_S
@@ -2987,7 +3191,7 @@ class PCRFrame(ttk.Frame):
         )
         self.client_temperature.start()
         self._enter_phase("initial")
-        from Drivers.DriverStepperSys import DriverStepperSys, spinMotorRPM_ramped
+        from Drivers.DriverStepperSys import DriverStepperSys
 
         # start_pcr_time NO se fija aquí: lo hace callback_start_experiment antes
         # de crear este hilo y el cliente UDP (ver allí el porqué).
@@ -2998,8 +3202,8 @@ class PCRFrame(ttk.Frame):
         # update_displayed_temperature en la primera lectura buena). Al retornar
         # aquí, experiment_pcr desmonta el hardware (sin guardar: no hubo corrida) y
         # _ui_poll_loop restaura la UI.
-        gate_deadline = time.time() + start_wait_s
-        while not self._temp_ever_valid and time.time() < gate_deadline:
+        gate_deadline = time.monotonic() + start_wait_s
+        while not self._temp_ever_valid and time.monotonic() < gate_deadline:
             if self.stop_udp_listenner.is_set():
                 return
             time.sleep(0.05)
@@ -3011,6 +3215,9 @@ class PCRFrame(ttk.Frame):
         self._run_started = True
 
         acceleration = float(pidGains.get("acceleration_spin", 200.0))
+        # Cota de lo que tarda el motor en frenar y volver a cero tras un Stop: alarga los
+        # plazos de _check_stop_timeouts mientras _motor_busy (ver _spin_motor).
+        self._motor_budget_s = _motor_stop_budget_s(rpm, acceleration)
         direction = "CW"
         if sistemaMotor is None:
             print("Creating new driver instance")
@@ -3023,18 +3230,17 @@ class PCRFrame(ttk.Frame):
         )
 
         # Spin inicial con tiempo específico
-        spinMotorRPM_ramped(
+        self._spin_motor(
             direction,
             rpm,
             ts,
             acceleration,
-            900.0,
-            True,
-            sistemaMotor,
-            time_exp=initial_spin_time,
-            stop_func=lambda: self.stop_event_motor.is_set(),
-            stop_event=self.stop_event_motor,
+            initial_spin_time,
+            lambda: self.stop_event_motor.is_set(),
         )
+        # Stop durante el spin inicial: no se crean los pines (el teardown tolera None).
+        if self._stopping():
+            return
         from Drivers.DriverGPIO import GPIOPin
 
         # Envuelto en _HeaterMeter: cada escritura se contabiliza para la
@@ -3063,6 +3269,8 @@ class PCRFrame(ttk.Frame):
         denat_skipped = _skip(denat_time)
         if not denat_skipped:
             self._reach_phase("denat_ramp", denat_temp, "denat", ts, break_if_below=False)
+            if self._stopping():
+                return
 
             # ----- Denaturation Hold
             self._hold_phase("h_denat", denat_temp, denat_time, ts, "denat_hold")
@@ -3117,15 +3325,20 @@ class PCRFrame(ttk.Frame):
             # Ancla del cronómetro del segmento final (hold + lectura final).
             # Se pone siempre, incluso si el hold se omite (ext_time_final<=0),
             # para que la lectura final igual cuente hacia abajo.
-            self.start_final_ext_time = time.time()
+            self.start_final_ext_time = time.monotonic()
             if not _skip(ext_time_final):
                 self._hold_phase("h_ext", ext_temp, ext_time_final, ts)
             else:
                 print("Skipping Final Extension hold: time <= 0")
+            if self._stopping():
+                return
             self._enter_phase("final_read")
             time.sleep(self.fluor_cfg["pre_sleep_s"])
             v_fluo_final = self._read_fluorescence(ads)
             print(f"Final fluorescence delta voltage: {v_fluo_final}")
+            # "done" solo en un fin natural: un Stop durante la lectura final no lo es.
+            if self._stopping():
+                return
             self._enter_phase("done")
 
     def _teardown_hardware(self):
@@ -3204,7 +3417,7 @@ class PCRFrame(ttk.Frame):
         "aborted_sensors" (watchdog), "aborted_timeouts" (salvaguarda de fases).
         Idempotente: gana el primer motivo."""
         if not self._stop_requested_at:
-            self._stop_requested_at = time.time()
+            self._stop_requested_at = time.monotonic()
             self._stop_reason = reason
         for event in (self.stop_event_motor, self.stop_udp_listenner):
             if event is not None:
@@ -3216,18 +3429,25 @@ class PCRFrame(ttk.Frame):
         Si el hilo no llegó a su cierre en PCR_STOP_FORCE_S (colgado en una espera),
         apaga el hardware desde aquí, como hacía el Stop de antes tras su join. True
         si pasó PCR_STOP_GIVEUP_S y el hilo sigue vivo: la UI se restaura igual.
+        Si al pedir el Stop el motor estaba girando (_motor_busy), ambos plazos suman
+        _motor_budget_s (frenado en rampa + go_zero): ese hilo no está colgado, y cerrar
+        la UART a media rampa dejaría el disco sin volver a cero.
         """
         if not self._stop_requested_at or not self.running_experiment:
             return False
-        waited = time.time() - self._stop_requested_at
-        if waited > PCR_STOP_FORCE_S and not self._run_closing and not self._stop_forced:
+        if self._motor_busy:
+            self._stop_motor_grace_s = self._motor_budget_s  # se queda: el motor frenaba al pedir el paro
+        force_s = PCR_STOP_FORCE_S + self._stop_motor_grace_s
+        giveup_s = PCR_STOP_GIVEUP_S + self._stop_motor_grace_s
+        waited = time.monotonic() - self._stop_requested_at
+        if waited > force_s and not self._run_closing and not self._stop_forced:
             self._stop_forced = True
             print(
-                f"warning: experiment thread did not exit within {PCR_STOP_FORCE_S:g}s,"
+                f"warning: experiment thread did not exit within {force_s:g}s,"
                 " forcing teardown"
             )
             self._teardown_hardware()
-        return waited > PCR_STOP_GIVEUP_S
+        return waited > giveup_s
 
     def _on_destroy(self, event=None):
         """Cierre de la app con una corrida activa: pide el paro. El hilo (no daemon)

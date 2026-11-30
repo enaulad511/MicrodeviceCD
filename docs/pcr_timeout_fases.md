@@ -1,6 +1,8 @@
 # Salvaguarda de tiempo por fase en el ciclado PCR
 
 > **26/10/2026:** el guardado pasó a `.xlsx` ([almacenamiento_por_experimento.md](almacenamiento_por_experimento.md)): la metadata va a la hoja `metadata` (filas `timeout_cfg`, `failed_cycles`, `timeouts`, `fresh`; `_timeouts_summary` → `_timeouts_meta`) y la columna `timeouts` a la hoja `photodetector`.
+>
+> **30/11/2026:** los plazos se miden con `time.monotonic()` (un salto de NTP ya no los mueve), y el *hold* adaptativo que sigue a un `cooling` vencido, o que se queda sin plazo con `factor 0`, ya no espera de más ([pcr_control_adaptativo.md](pcr_control_adaptativo.md) §14). Pendiente de validar en el equipo.
 
 Archivos modificados: `ui/PcrFrame.py` · `resources/settings.json` · `templates/utils.py`
 
@@ -40,7 +42,10 @@ Si la fase supera su límite **se abandona y se pasa a la siguiente**:
   `False`) y el *hold* lo retoma.
 - **`cooling` → `low_hold`** (o directo a `ext_ramp` si Low se omite). El
   `stop_func` del motor incluye el vencimiento, así que el disco frena y vuelve a cero
-  como siempre.
+  como siempre. Con el control adaptativo, el `low_hold` arranca su reloj **de inmediato**
+  (no espera el acercamiento a ±`hold_arm_c`) y sin soltar `hold_pmax`; antes esperaba hasta
+  los 20 s de su red. Detalle en
+  [pcr_control_adaptativo.md](pcr_control_adaptativo.md) §14.
 
 Un solo reloj por fase: en las rampas cubre la pre-rampa **y** el PI; en `cooling`, el
 giro **y** la espera pasiva.
@@ -105,7 +110,7 @@ ciclo 1.
 
 | clave | default | significado |
 |-------|:-------:|-------------|
-| `phase_timeout_factor` | `3.0` | múltiplo del estimado. **`0` desactiva la salvaguarda** (vuelve a esperar sin límite). |
+| `phase_timeout_factor` | `3.0` | múltiplo del estimado. **`0` desactiva la salvaguarda** (rampas y `cooling` vuelven a esperar sin límite). El *hold* adaptativo no: su red de arranque del reloj usa entonces `phase_timeout_floor_s` (30/11/2026; [adaptativo](pcr_control_adaptativo.md) §14). |
 | `phase_timeout_floor_s` | `20.0` | límite mínimo en segundos. |
 | `ramp_s_per_c` | `0.2` | s/°C del estimado de calentamiento (y de la preview). |
 | `cool_s_per_c` | `1.0` | s/°C del estimado de enfriamiento (giro + cola pasiva, medido en §7.1). |
@@ -140,8 +145,8 @@ default.
 
 ## 6. Carga computacional
 
-El chequeo es una comparación `time.time() > deadline` por vuelta de un lazo que ya
-existía; el estimado se calcula una vez por fase.
+El chequeo es una comparación `time.monotonic() > deadline` por vuelta de un lazo que ya
+existía (`time.time()` hasta el 29/11/2026); el estimado se calcula una vez por fase.
 
 Además, este cambio **bajó** la carga: los lazos de espera giraban sin pausa. La pre-rampa
 hacía `pin_heating.write(True)` en un lazo sin `sleep` durante todo el blast, y las ramas

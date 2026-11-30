@@ -252,7 +252,7 @@ submuestreado, §9) con **lo que se ve**, en columnas (desde el 30/11/2026):
 | Hoja | Columnas | Contenido |
 | --- | --- | --- |
 | `samples` | `experiment \| i \| temp \| temp2 \| time` | una fila por muestra de temperatura; `i` = número de muestra original; `temp2`/`time` vacíos si la corrida no los trae |
-| `photo` | `experiment \| i \| value` | Δ del fotodetector por ciclo (nunca se submuestrea) |
+| `photo` | `experiment \| i \| value` | Δ del fotodetector por ciclo (nunca se submuestrea). Una lectura fallida (celda vacía en la corrida, `NaN` en memoria) conserva su posición `i` y sale vacía ([cambios_fluorescencia.md](cambios_fluorescencia.md) §4) |
 | `segments` | `experiment \| ia \| ib` | extremos en números de muestra originales |
 | `meta` | `key \| experiment \| value` | `dt` (legado), `window_lo`/`window_hi`, y una fila `factor` por experimento (factor acumulado; su orden es el de los experimentos) |
 | `rates` | (sin cambios) | resumen legible, no se reimporta: una fila por segmento + `mean_/std_` por tipo |

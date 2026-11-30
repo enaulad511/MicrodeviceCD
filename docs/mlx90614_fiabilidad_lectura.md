@@ -126,6 +126,15 @@ Al migrar el PID al IR, `_secondary_idx()` ([PcrFrame.py:395](../ui/PcrFrame.py#
 empareja `ir_object` (idx 1) con la termocupla (idx 2), así que la termocupla queda
 automáticamente como señal de respaldo del watchdog.
 
+**Qué ve el control mientras dura el fallo (30/11/2026).** Una lectura inválida del primario
+ya no marca la temperatura como antiquísima (`temp_ts = 0.8`, heater apagado al instante): no
+toca `temp_ts`, y el PID sigue con el último valor mientras la edad de la última lectura
+**válida** no pase del umbral de frescura (el de las rampas o *holds*, o `fresh_age_s`
+derivado de la cadencia, con tope `fresh_age_cap_s` = 1 s); después el heater se apaga, y el
+watchdog de "ambas caídas" sigue por encima
+([pcr_temperature_control.md](pcr_temperature_control.md) §9). Con el IR al mando, un NACK
+aislado ya no corta la potencia, y una racha larga sí. Pendiente de validar en el equipo.
+
 Sostener el último valor 80 ms es inocuo para un lazo térmico de dinámica en
 segundos — por eso un solo reintento alcanza.
 

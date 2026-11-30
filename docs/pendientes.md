@@ -10,7 +10,7 @@ Leyenda:
 - **DEV**: código o decisión, sin equipo.
 - Prioridad: ⬆ alta, ➖ media, ⬇ baja.
 
-Actualizado: 27/11/2026.
+Actualizado: 30/11/2026.
 
 ## Preparación común antes de cualquier prueba en el equipo
 
@@ -27,6 +27,13 @@ Los dos primeros pasos se repiten cada vez que haya código local sin subir.
 
 ## PCR (control térmico)
 
+- [ ] ⬆ HW — **Correcciones de control del 30/11:** 15 hallazgos de la revisión de
+      `PcrFrame.py` (reloj monótono, `temp_ts`, PWM, `break_if_below`, Stop y motor,
+      fluorescencia, `pid_changes`), hechos en código y probados solo en simulación/banco.
+      El PWM cambia el duty bajo del clásico **y** del adaptativo, y `break_if_below` y el
+      apagado del heater tocan el camino clásico, así que conviene un A/B contra una corrida
+      anterior; el modo `classic` del banco ya debe diferir de HEAD
+      ([pcr_pendientes.md](pcr_pendientes.md) 19, §12).
 - [ ] ⬆ HW — **Control adaptativo: correr los arreglos del 26/10 en el equipo.** Se
       validó ese día (mismo disco, dos cámaras): mejora los *holds* contra el clásico
       (high en ±0.5 el 57–73 % contra 19–27 %; extensión final 85 % contra 16–26 %), sin

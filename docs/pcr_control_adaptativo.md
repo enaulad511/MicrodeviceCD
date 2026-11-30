@@ -11,6 +11,8 @@
 > **04/11/2026, corridas Newn4 (§12):** el ajuste final **cumple en una cámara sin eventos** y falla en la otra, con **eventos de calor** discretos que el control no puede corregir. El modelo de la planta cambia: lo que varía entre corridas es el acople del heater, no la masa, y durante la corrida se calienta el ambiente del equipo.
 >
 > **06/11/2026, reloj del *hold* (§13):** el tiempo del *hold* contaba desde que la rampa entregaba, antes de llegar al setpoint. Ahora arranca a ±`hold_arm_c` (1 °C) del setpoint. Falta validarlo en el equipo.
+>
+> **30/11/2026, correcciones de control (§14):** el reloj del *hold* tiene red finita aun con `phase_timeout_factor 0`, el *hold* de low arranca de inmediato tras un `cooling` vencido, y la tasa de fin de subida sale de lecturas distintas. Implementado y probado solo en simulación/banco; pendiente de validar en el equipo.
 
 Archivo: [ui/PcrFrame.py](../ui/PcrFrame.py) (`_ramp_adaptive`, `_hold_adaptive`,
 `_adaptive_cfg`). Config: `settings.json` → `pcr_adaptive`. **Apagado por defecto.**
@@ -49,7 +51,9 @@ disco durante la corrida**.
    rápida. Apagar del todo haría caer la temperatura tras el pico. Termina cuando la
    temperatura baja 0.15 °C de su máximo, cuando la subida cae de 0.8 °C/s (ya sube solo
    por el *feed-forward*) o a `coast_window_s`. El resto del acercamiento lo hace el
-   *hold*.
+   *hold*. Esa tasa se calcula con **lecturas distintas** (una por `temp_ts`), no con
+   muestras de reloj de una temperatura congelada: un hueco de UDP no se lee como fin de la
+   subida (§14).
 3. **Aprende:** `coast += coast_learn · (máximo de la subida rápida − setpoint)`. Pasarse
    adelanta el corte y quedarse corto lo atrasa. Hay un `coast` por rampa, porque high y
    ext difieren mucho en el mismo disco.
@@ -87,8 +91,9 @@ disco durante la corrida**.
   temperatura mide 0, y eso no es el duty de régimen.
 - **Reloj** (§13): el tiempo del *hold* cuenta desde la primera lectura fresca a
   ±`hold_arm_c` del setpoint. Antes de eso el control es el mismo, pero la fase sigue siendo
-  la anterior (`*_ramp` o `cooling`). Arranca de inmediato tras una rampa vencida y, como red,
-  al vencer su propio plazo de acercamiento.
+  la anterior (`*_ramp` o `cooling`). Arranca de inmediato tras una rampa vencida o un
+  `cooling` vencido y, como red, al vencer su propio plazo de acercamiento (con
+  `phase_timeout_factor 0`, a los `phase_timeout_floor_s`; §14).
 
 Todo lo aprendido se reinicia en cada corrida: el disco cambia.
 
@@ -972,9 +977,11 @@ El *hold* de low entra siempre dentro de ±1 °C: el enfriamiento ya espera a `l
   En el clásico se declara al entrar, como antes. La extensión final no cambia de fase:
   `final_ext` cubre el acercamiento y el *hold*.
 - **Rampa vencida** (atasco): arranca de inmediato, como antes. Esperar alargaría el atasco, y
-  ese ciclo ya quedó registrado como fallido.
+  ese ciclo ya quedó registrado como fallido. Desde el 30/11/2026 también tras un `cooling`
+  vencido (§14).
 - **Red:** si no llega, arranca al vencer un plazo propio, `_phase_deadline` sobre el error de
-  entrada (en la práctica el piso de 20 s). Imprime `hold clock started anyway`. **No es un
+  entrada (en la práctica el piso de 20 s; con `phase_timeout_factor 0` no hay plazo y,
+  hasta el 29/11/2026, el *hold* podía esperar para siempre: §14). Imprime `hold clock started anyway`. **No es un
   timeout de fase:** no cuenta como ciclo fallido. Registrarlo como timeout habría podido
   abortar una corrida lenta por tres acercamientos lentos seguidos (`max_failed_cycles`).
 - `hold_arm_c 0` = reloj desde la entrada, idéntico al código anterior.
@@ -1019,5 +1026,58 @@ acercamiento como *hold*, así que para medir este cambio hay que pasarle el có
 - [ ] En los datos, `high_hold` y `denat_hold` empiezan a ±1 °C y duran lo programado.
 - [ ] Sin timeouts nuevos, y el ciclo dura ~1–4 s más.
 
+## 14. Correcciones del 30/11/2026: red del reloj, `cooling` vencido y tasa de la inercia
+
+Salen de la revisión de código de `ui/PcrFrame.py` (resumen en
+[pcr_temperature_control.md](pcr_temperature_control.md) §10). **Implementado el 30/11/2026 y
+verificado solo en simulación y banco; pendiente de validar en el equipo.** Aplican
+únicamente con `enabled 1`; `hold_arm_c 0` sigue dando el reloj desde la entrada.
+
+**1. El reloj del *hold* no puede esperar para siempre.** La red del §13 es
+`_phase_deadline` sobre el error de entrada, y con `phase_timeout_factor 0` esa función
+devuelve `None` (salvaguarda desactivada). Si la temperatura nunca llegaba a ±`hold_arm_c`,
+el reloj no arrancaba nunca y el *hold* no terminaba. Ahora, sin plazo, la red es
+`t_entrada + phase_timeout_floor_s` (piso 0 = el reloj arranca de inmediato). Sigue sin ser
+un timeout de fase: no cuenta como ciclo fallido.
+
+**2. `cooling` vencido → el *hold* de low arranca de inmediato.** Cuando el enfriamiento
+supera su límite ([pcr_timeout_fases.md](pcr_timeout_fases.md) §2), `_run_cycle` marca
+`_adapt_cool_expired` y `_hold_adaptive` lo consume: el reloj arranca en la entrada
+(`Adaptive h_low: cooling timed out → hold clock started at once`), igual que tras una rampa
+vencida. Antes esperaba hasta la red de 20 s sin motivo: el ciclo ya estaba registrado como
+fallido. Diferencias con la rampa vencida:
+
+- **No suelta `hold_pmax`.** El freno solo lo suelta `_adapt_ramp_expired` (la rampa no
+  llegó y hay que empujar); tras un `cooling` vencido el disco está por encima del
+  setpoint, así que no se pide más potencia.
+- El flag lo reinicia `_reach_phase` al empezar (una rampa tiene su propio resultado) y
+  `_run_pcr` al empezar la corrida.
+
+**3. El plazo de acercamiento usa la tasa de enfriamiento si se entra por encima.** El
+estimado de la red del §13 usaba siempre `ramp_s_per_c` (calentar). Si el *hold* se entra con
+`temp > setpoint` (el disco baja solo hacia él, p. ej. tras un `cooling`), ahora usa
+`cool_s_per_c`. Aplica a cualquier *hold* adaptativo que entre por encima del setpoint.
+
+**4. Fin de la subida rápida con lecturas distintas** (`_ramp_adaptive`, fase de inercia,
+§2). La tasa que decide "ya no sube rápido" (`PCR_ADAPT_RISE_END_CPS`, 0.8 °C/s) se calculaba
+con una muestra de `self.temp` por vuelta del lazo, repetida aunque no hubiera lectura
+nueva. Si el UDP se atrasaba un momento, la temperatura quedaba congelada, la tasa caía a ~0
+y la inercia leía el hueco como fin de la subida. Ahora la ventana guarda `(temp_ts, temp)`
+**solo cuando llega una lectura nueva**: durante un hueco no se agrega nada y la tasa
+conserva su último valor. `coast_window_s` sigue acotando la fase. La fase de potencia plena
+usa el mismo criterio (una muestra por sello) y, desde el 30/11/2026, toma el sello antes
+que la temperatura ([pcr_temperature_control.md](pcr_temperature_control.md) §10.2).
+
+**Por validar en el equipo:**
+
+- [ ] Corrida con el adaptativo: ningún `Adaptive … hold clock started anyway` nuevo, y
+      ninguna rampa corta la inercia por un hueco de UDP (el `coast` aprendido no se desvía
+      en los ciclos con huecos; `dt_max` de la metadata).
+- [ ] Si algún ciclo vence `cooling`: `Adaptive h_low: cooling timed out → hold clock started at once`
+      y el `low_hold` aparece en la columna `phase` desde el primer instante.
+- [ ] Comparar con una corrida anterior al 30/11: el clásico y el adaptativo cambian también por el
+      PWM y por `break_if_below` ([pcr_temperature_control.md](pcr_temperature_control.md) §1, §3),
+      así que conviene A/B ([pcr_pendientes.md](pcr_pendientes.md) punto 19).
+
 __author__ = "Edisson A. Naula"
-__date__ = "$ 06/11/2026 $"
+__date__ = "$ 30/11/2026 $"

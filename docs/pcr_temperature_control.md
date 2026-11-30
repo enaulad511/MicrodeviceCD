@@ -16,6 +16,12 @@ ventana `WINDOW` (PWM de software de ciclo lento). La temperatura llega por broa
 UDP del Arduino del disco (~10 Hz), por lo que una lectura puede **envejecer** si el
 feed se interrumpe.
 
+El ON y el OFF de cada ventana se esperan en pasos de `WINDOW/10`, pero **sin pasarse del
+fin del intervalo** (30/11/2026, §10). Antes cada espera se redondeaba hacia arriba a un
+múltiplo de `WINDOW/10`: con `power` 0.02 el ON duraba `0.1·WINDOW` y el OFF `1.0·WINDOW`,
+un duty real de ~9 % (cuenta por construcción, no medida en el equipo). Rige para el
+clásico (`hold_temperature`) y para el adaptativo (`_pwm_window`).
+
 Históricamente convivían dos formas de subir a un setpoint:
 
 | Fase | Estrategia previa | Salida del lazo |
@@ -66,6 +72,13 @@ La pre-rampa se **omite** cuando `break_if_below` es verdadero.
   extensión/baja.
 - **Desnaturalización** se invoca con `break_if_below=False`: parte de temperatura
   ambiente, muy por debajo del setpoint, así que el blast siempre corre.
+- **Solo si de verdad se llega caliente (30/11/2026).** Al entrar, `_reach_phase` apaga
+  `break_if_below` cuando `temp` está más de `PCR_REACH_TOL_C` (0.5 °C) por debajo del
+  setpoint, e imprime `<fase>: … °C is more than 0.5 °C below … °C → full ramp`. Antes
+  bastaba `temp < setpoint`: si el *hold* de denaturación terminaba 2–3 °C abajo, la rampa
+  del ciclo 1 se saltaba y el `high_hold` tenía que subir solo. La regla está en
+  `_reach_phase`, así que clásico y adaptativo la comparten. `PCR_REACH_TOL_C` es también
+  la tolerancia de llegada de las rampas clásicas (antes el literal `0.5`).
 
 ## 4. Parámetros (`settings.json` → `pidControllerRPM`)
 
@@ -136,6 +149,12 @@ cualquier fase sin la clave conserva el comportamiento PI puro previo.
   ([pcr_fin_corrida.md](pcr_fin_corrida.md)).
 - El riesgo de *runaway* del blast inline de denat queda **cerrado** al compartir la
   guarda de `MAX_AGE`.
+- **El heater queda apagado en toda salida de `_reach_temperature_pi`** (30/11/2026).
+  Antes solo lo apagaba la salida por timeout. Las salidas tempranas del clásico
+  (`break_if_below`, ya dentro de la tolerancia, Stop) devolvían `True` sin escribir el
+  pin: si no se llegaba a entrar al PI, seguía en ON por el pre-armado hasta que el
+  *hold* siguiente lo escribía. Ahora hay un `write(False)` justo antes del `return True`
+  final. El pre-armado del que llama se conserva.
 - No se introducen escrituras CSV nuevas; el flag `dev` no se ve afectado.
 
 ## 7. Omisión de fases con tiempo ≤ 0 (skip-on-zero)
@@ -186,8 +205,9 @@ extrañas el ciclo simplemente procede sin colgarse ni dejar el lazo varado.
 
 ### `break_if_below` y la desnaturalización omitida
 
-`break_if_below=True` significa "si `temp < setpoint`, sal de inmediato sin calentar".
-En el ciclo 0 esto era seguro **solo** porque se asumía llegar caliente del hold de
+`break_if_below=True` significa "si `temp < setpoint`, sal de inmediato sin calentar"
+(desde el 30/11/2026, solo si `temp` no está más de 0.5 °C bajo el setpoint: §3). En el
+ciclo 0 esto era seguro **solo** porque se asumía llegar caliente del hold de
 denaturación. Si `denat_time <= 0`, ese supuesto se rompe: el ciclo 0 arrancaría frío y
 el "Reach High" saldría sin calentar. Por eso `experiment_pcr` calcula
 `denat_skipped = _skip(denat_time)` y lo pasa a `_run_cycle`, que usa
@@ -340,8 +360,13 @@ el heater encendido. La regla la conserva por construcción:
 - **Solo una degradación sostenida** de la cadencia relaja el umbral, y nunca más allá de
   `fresh_age_cap_s` = 1.0 s. Más allá de eso ya es un stall, no una cadencia.
 - **El watchdog de sensores** (`temp_stale_s` = 10 s) sigue por encima de todo.
-- **Lecturas inválidas del primario** siguen fijando `temp_ts = 0.8`, es decir, vieja
-  siempre. Y no alimentan la ventana.
+- **Lecturas inválidas del primario** no tocan `temp_ts` (desde el 30/11/2026, §10.2).
+  Antes lo fijaban a 0.8, "vieja siempre": una sola lectura fallida apagaba el heater de
+  inmediato, sin importar el umbral relativo a la cadencia de arriba. Ahora el control
+  sostiene el último valor ([temp_source_selector.md](temp_source_selector.md) §5) y la
+  edad crece desde la última lectura **válida**, así que el heater se apaga solo cuando
+  esa edad pasa del umbral efectivo (`fresh_age_s`), y el watchdog de sensores sigue por
+  encima. Tampoco alimentan la ventana de huecos.
 
 ### Configuración (`pidControllerRPM`)
 
@@ -354,4 +379,69 @@ Se leen una vez por corrida en `experiment_pcr`, junto a la salvaguarda de fases
 metadata del CSV registra la config y el último umbral efectivo:
 `-fresh: x1.5 cap 1s eff 0.408s` (`eff 0.000s` = nunca llegó a medirse cadencia).
 
+## 10. Correcciones de control del 30/11/2026
+
+Revisión de código de `ui/PcrFrame.py`: quince hallazgos corregidos. **Estado: implementado
+el 30/11/2026 y verificado solo en simulación y banco en Windows; pendiente de validar en el
+equipo** ([pcr_pendientes.md](pcr_pendientes.md) punto 19). Aquí está lo que toca a este
+documento; el PWM, `break_if_below` y el apagado del heater están en §1, §3 y §6.
+
+### 10.1 Los intervalos de control usan el reloj monótono
+
+Plazos de fase, ventanas de PWM, frescura, `heater_on_s`, temporizadores del Stop y la ETA
+usan `time.monotonic()`. Con `time.time()` un salto de NTP a mitad de corrida podía acortar
+o alargar una fase, o dejar `now − temp_ts` negativo o enorme (heater apagado por una
+lectura "vieja" de golpe). Consecuencias para quien edite el código:
+
+- **`temp_ts` es un instante monótono**, no una hora: solo sirve para restarlo de
+  `time.monotonic()`.
+- **El reloj de pared queda solo para el eje de datos:** `start_pcr_time`,
+  `elapsed_pcr_time`, el sello de recepción de `ClientUDP` que se acumula en `data_time`
+  ([pcr_eje_tiempo.md](pcr_eje_tiempo.md) §2) y la hora de los eventos de `pid_changes`
+  (10.3). Por eso `data_time` **no** sale de `temp_ts`.
+- Los bancos de `files_test/ajuste_21oct` sustituyen el módulo `time` de `ui.PcrFrame` por un
+  reloj con solo `time()` y `sleep()`: necesitan también `monotonic()`.
+
+### 10.2 `temp_ts`: solo lecturas válidas, publicado al final
+
+- **Una lectura inválida del primario no toca `temp_ts`** (§9).
+- **Orden de publicación.** El callback UDP calcula primero la EMA (`self.temp`,
+  `self.temp_secondary`) y **al final** publica `temp_ts` y llama a `_note_rx`, con el
+  mismo instante monótono tomado al entrar. Los lectores leen `temp_ts` **antes** que
+  `self.temp` (`hold_temperature`, `_reach_temperature_pi`, `_hold_adaptive`,
+  `_ramp_adaptive`): así nunca emparejan un sello nuevo con una temperatura vieja. Antes el
+  callback escribía el sello primero.
+- **Una sola copia del sello por vuelta.** La fase 1 de `_ramp_adaptive` leía `temp_ts` tres
+  veces por iteración, y una lectura nueva entre ellas podía dar `IndexError` en `seen[0]`.
+  Ahora toma `ts_now` y `y_now` una vez, en ese orden, y estima con ellos. La fase 2 usa el
+  sello además para calcular la tasa de fin de subida con lecturas distintas
+  ([pcr_control_adaptativo.md](pcr_control_adaptativo.md) §14).
+
+### 10.3 Ganancias editadas a mitad de corrida: fila `pid_changes`
+
+`_load_phase_pid` relee `settings.json` en cada fase, así que editar una ganancia durante la
+corrida sigue surtiendo efecto (es deliberado). Pero la hoja `settings` es la foto **al
+arrancar** (`run_settings`) y podía no coincidir con lo que el control usó.
+
+- `_pid_params` arma el dict de la fase (mismas claves y defaults de siempre) y
+  `_note_pid_change` lo compara con el último usado para esa fase (`_pid_used`) o, la
+  primera vez, con lo que registró la hoja `settings`. Si alguna clave difiere agrega
+  `(ciclo, fase, t, "KP 0.15->0.3, KI 0.5->0.6")` a `pid_changes` e imprime
+  `PID <fase> changed mid-run (cycle N): …`. `t` va en segundos desde `start_pcr_time`
+  (eje de datos).
+- La hoja `metadata` lleva la fila **`pid_changes`** (`_pid_changes_meta`, justo después de
+  `timeouts`): `c7 high t312.4s KP 0.15->0.3|…`, o `none`.
+- Solo cubre las ganancias por fase. `pcr_adaptive`, `pcr_fluorescence` y la salvaguarda de
+  fases se leen una vez por corrida, así que no pueden cambiar a media corrida.
+
+### 10.4 El resto de las correcciones
+
+| tema | doc |
+|---|---|
+| Stop durante rampa/hold ya no corre el enfriamiento ni borra el paro del motor; Stop durante el giro no fuerza el cierre a media rampa; ciclo truncado no actualiza estadísticas | [pcr_fin_corrida.md](pcr_fin_corrida.md) §3.1–§3.2 |
+| Lectura de fluorescencia abortada no se guarda; error del ADS por muestra; ventana sin muestras válidas → celda vacía | [cambios_fluorescencia.md](cambios_fluorescencia.md) §4 |
+| Red del reloj del *hold* con `phase_timeout_factor 0`; *hold* tras `cooling` vencido; tasa de fin de subida con lecturas distintas | [pcr_control_adaptativo.md](pcr_control_adaptativo.md) §14 |
+| `cooling` vencido y factor 0 vistos desde la salvaguarda de fases | [pcr_timeout_fases.md](pcr_timeout_fases.md) §2, §4 |
+
 __author__ = "Edisson A. Naula"
+__date__ = "$ 30/11/2026 $"
