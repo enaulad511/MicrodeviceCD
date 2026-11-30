@@ -67,3 +67,10 @@ _Evitar_: amplitud
 El intervalo [E_min, E_max] del barrido dentro del cual se muestra la corrida y se calculan los picos.
 Es el último **aplicado** (Apply); lo escrito en los campos sin aplicar no cuenta.
 _Evitar_: ventana (reservada a un intervalo de tiempo), región, rango vigente
+
+### Análisis de corridas
+
+**Submuestreo** (en la UI: *Downsample*):
+Conservar 1 de cada N muestras reales de una curva de temperatura, sin filtro ni promedio;
+N es el **factor de submuestreo**. Cada valor que queda es una muestra medida, con su tiempo real.
+_Evitar_: diezmado, decimación (implican un filtro antialias), promedio, downsampling (en los docs)

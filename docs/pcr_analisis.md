@@ -1,6 +1,9 @@
 # Análisis PCR (pestaña «PCR» de AnalysisWindow)
 
 > **26/10/2026:** el guardado pasó a `.xlsx` ([almacenamiento_por_experimento.md](almacenamiento_por_experimento.md)): Load carga un solo `<slug>_pcr_data_<ts>.xlsx` (ya no se empareja el hermano `_photodetector_data_`); Export escribe un libro con hojas `bundle` + `rates` (antes `<name>.csv` + `_rates.csv`). `load_csv`/`_read_temp_csv` → `load_file`/`_read_temp_rows`.
+>
+> **30/11/2026:** submuestreo manual `Downsample N` (§9) y Export en columnas (`samples`,
+> `photo`, `segments`, `meta`, `rates`; §7). El `bundle` largo solo se lee al importar.
 
 Pestaña de análisis para las corridas de [ui/PcrFrame.py](../ui/PcrFrame.py): carga los
 datos guardados (temperatura + fotodetector), dibuja las curvas y mide **tasas de
@@ -57,10 +60,15 @@ eje sigan siendo cada una honesta.
 ## 3. Modelo de datos
 
 - `PcrExperiment`: `temps` (np.array denso), `times` (eje real; vacío = sin `t_s`),
-  `photo` (np.array, delta por ciclo), `visible`, y `segments`. `xs(dt, n)` es el único
-  punto que decide entre tiempo real y sintético.
-- `PcrSegment`: par de **índices de muestra** `(ia, ib)` — no de tiempos, así que los
-  bundles exportados antes del cambio de eje siguen importando igual. La tasa se deriva
+  `idx` (número de muestra **original** de cada muestra mostrada; `arange(n)` sin
+  submuestreo), `photo` (np.array, delta por ciclo), `visible`, y `segments`. `xs(dt, n)`
+  es el único punto que decide entre tiempo real y sintético (el sintético es `idx · dt`).
+  Esos arreglos son la **vista** al factor de submuestreo vigente; los datos tal como se
+  cargaron quedan aparte (`_src_*`) y nunca se tocan (§9).
+- `PcrSegment`: par de **números de muestra originales** `(ia, ib)` — no de tiempos ni
+  de posiciones en la curva mostrada, así que los bundles exportados antes del cambio de
+  eje siguen importando igual y el segmento es el mismo a cualquier N (§9). La posición
+  en la curva sale de `exp.pos(ia)`. La tasa se deriva
   del eje del experimento en `PcrExperiment.seg_metrics` → `rate = ΔT / Δt` [°C/s], con
   `Δt = t_b − t_a`. Signo **positivo → calentamiento**, negativo → enfriamiento
   (clasificación por signo, decisión Q7).
@@ -184,9 +192,11 @@ muestra; **no descarta datos ni segmentos**, solo la vista. Su propósito es **a
 región para seleccionar segmentos** con precisión (por eso los segmentos se siguen
 dibujando dentro de la ventana).
 
-- **Índices de muestra**, no segundos (`_window`, [pcr.py:319](../ui/analysis/pcr.py#L319)):
-  robusto a cambios de `dt`. En blanco = rango completo; entradas inválidas o `start≥end`
-  → completo. Se recorta a la longitud máxima entre experimentos visibles.
+- **Números de muestra originales**, no segundos (`_window`): robusto a cambios de `dt` y
+  al submuestreo — a cualquier N la misma ventana muestra el mismo tramo de la corrida
+  (`exp.span(lo, hi)` la traduce a posiciones de la curva mostrada). En blanco = rango
+  completo; entradas inválidas o `start≥end` → completo. Se recorta a la última muestra
+  entre experimentos visibles.
 - **Global**: una sola ventana para todos los experimentos superpuestos (como `dt`).
 - **Persistente**: el canvas se recrea en cada redibujo (el zoom del toolbar mpl se
   pierde), pero la ventana sobrevive porque vive en los `StringVar`. `<Return>` en
@@ -203,10 +213,10 @@ dibujando dentro de la ventana).
   **no** se expande para encajar un segmento — recortar es el objetivo.
 - **Picado restringido a la ventana**: con ventana activa, `_nearest_temp_index` limita las
   muestras candidatas a `[lo, hi]` para que A/B caigan sobre lo que se ve.
-- **Round-trip**: `export_results` escribe una fila global `window` (`a`=lo, `b`=hi, solo si
-  hay ventana activa) junto a la fila `dt`; `import_analysis` la restaura en los campos (si
-  falta, deja la vista actual intacta, igual que `dt`). El guard de import (columna
-  `record`) no cambia.
+- **Round-trip**: `export_results` escribe `window_lo` / `window_hi` en la hoja `meta` (solo
+  si hay ventana activa) junto a `dt`; `import_analysis` la restaura en los campos (si
+  falta, deja la vista actual intacta, igual que `dt`). Los bundles viejos la traían como
+  registro `window` (`a`=lo, `b`=hi) y se siguen leyendo.
 
 ## 5. Picado de segmentos (dos clics)
 
@@ -236,18 +246,30 @@ Cualquier cambio recomputa tabla + gráficas de tasas.
 ## 7. Export / Import (round-trip con segmentos)
 
 Como las demás pestañas, permite cargar **múltiples** experimentos. `export_results`
-escribe dos archivos (decisión Q10):
+escribe **un** libro `pcr_analysis_<ts>.xlsx` (`_ds<k>` al final si algún experimento va
+submuestreado, §9) con **lo que se ve**, en columnas (desde el 30/11/2026):
 
-- **`<name>.csv`** — bundle **re-importable**, formato largo con columna `record`:
-  `dt` (una fila global), `temp` (experimento, índice, valor), `temp2` (secundario),
-  `time` (eje temporal real, ausente en bundles anteriores → cae al Legacy dt), `photo`
-  (experimento, ciclo, valor) y `segment` (experimento, `a`, `b`). `import_analysis`
-  reconstruye cada experimento **con sus segmentos** y restaura el `dt`.
-- **`<name>_rates.csv`** — resumen legible (solo lectura, no se reimporta): una fila por
-  segmento (tiempos, temperaturas, ΔT, Δt, tasa) + `mean_/std_` por tipo y experimento.
+| Hoja | Columnas | Contenido |
+| --- | --- | --- |
+| `samples` | `experiment \| i \| temp \| temp2 \| time` | una fila por muestra de temperatura; `i` = número de muestra original; `temp2`/`time` vacíos si la corrida no los trae |
+| `photo` | `experiment \| i \| value` | Δ del fotodetector por ciclo (nunca se submuestrea) |
+| `segments` | `experiment \| ia \| ib` | extremos en números de muestra originales |
+| `meta` | `key \| experiment \| value` | `dt` (legado), `window_lo`/`window_hi`, y una fila `factor` por experimento (factor acumulado; su orden es el de los experimentos) |
+| `rates` | (sin cambios) | resumen legible, no se reimporta: una fila por segmento + `mean_/std_` por tipo |
 
-`import_analysis` valida por la presencia de la columna `record`; si falta, avisa que se
-eligió el archivo equivocado (p. ej. el `_rates.csv`).
+`import_analysis` reconstruye cada experimento **con sus segmentos**, restaura `dt` y la
+ventana, y lee las columnas **por nombre**. Reconoce el formato por la hoja `samples`; si no
+está, lee la hoja **`bundle`** de formato largo de los exports anteriores (y de los CSV
+convertidos con `tools/csv_to_xlsx.py`): columna `record` con `dt`, `window`, `temp`,
+`temp2`, `time`, `photo`, `segment`. Sin ninguna de las dos (p. ej. se eligió una corrida
+`_pcr_data_`) avisa en el status.
+
+**Por qué se cambió el formato.** El bundle largo ponía cada muestra en **tres filas de seis
+celdas** (`temp`, `temp2`, `time`): el export de 13 corridas del 09/11 llegó a **44 MB** y
+1.8 M filas, frente a 1–3 MB de cada corrida. En columnas, el mismo contenido ocupa
+**×1.69 menos** (medido: 5.76 → 3.41 MB en el export del 26/10, round-trip exacto). No es
+más porque lo que domina son los floats exactos (`repr`, [almacenamiento_por_experimento.md](almacenamiento_por_experimento.md)
+§2), no la repetición de celdas. La reducción grande la da el submuestreo (§9).
 
 ## 8. Canal secundario (overlay de referencia)
 
@@ -272,8 +294,9 @@ instrumento regula es la que define las tasas de calentamiento/enfriamiento).
   sigue calculando **solo del primario** (el overlay puede recortarse, como los
   segmentos): la ventana existe para picar sobre el primario.
 - **Round-trip.** El bundle re-importable gana un registro **`temp2`** (experimento,
-  índice, valor) por muestra del secundario; `import_analysis` lo reconstruye en
-  `temps_secondary`. Bundles viejos sin `temp2` → experimento sin overlay (sin romper).
+  índice, valor) por muestra del secundario —desde §9, la columna `temp2` de `samples`—;
+  `import_analysis` lo reconstruye en `temps_secondary`. Bundles viejos sin `temp2` →
+  experimento sin overlay (sin romper).
   El resumen `_rates.csv` **no** cambia (solo mide tasas del primario).
 - **Checkbox "Show secondary"** (`toolbar2`, `command=self._redraw`). Bandera **global**,
   una sola para todos los experimentos: el secundario es un cross-check de solo lectura,
@@ -287,6 +310,59 @@ instrumento regula es la que define las tasas de calentamiento/enfriamiento).
   checkbox homónimo de la gráfica en vivo
   ([temp_source_selector.md](temp_source_selector.md) §9).
 
+## 9. Submuestreo (Downsample N)
+
+**Problema (30/11/2026).** Los exports del análisis pesaban demasiado para compartir y
+archivar (44 MB con 13 corridas, §7). Las corridas `_pcr_data_` (1–3 MB) se quedan como
+están: son la fuente a resolución completa. El submuestreo es **manual**: nada se reduce
+si no se pide.
+
+**Qué hace.** Campo **`Downsample N: [1] ↻ Apply`** en la fila 1b de la barra (junto a
+View; Enter también aplica). Conserva **1 de cada N muestras reales** de la curva de
+temperatura (término en [GLOSSARY.md](../GLOSSARY.md): *submuestreo*):
+
+- Empieza en la primera muestra y conserva **siempre la última** (el eje termina donde
+  termina la corrida) y **los extremos A/B de cada segmento**, para que **ninguna tasa
+  cambie con N**. Es la única excepción al 1-de-N puro.
+- **Sin promedio ni filtro**: cada valor que queda es una muestra medida, con su `t_s`
+  real. Un promedio aplanaría los sobrepicos de high/denat, que son justo lo que se revisa.
+  El costo es que un 1-de-N puede saltarse la muestra del máximo de un sobrepico; para
+  medir picos está la corrida original.
+- Solo toca `temp`, `temp2` y `time`. El fotodetector (una lectura por ciclo) no se reduce.
+
+**Estado global, solo lo aplicado cuenta.** `_ds_n` es un único N para toda la pestaña y
+solo cambia con Apply; lo escrito en el campo sin aplicar no cuenta. Todo lo cargado
+(incluida la corrida sembrada en vivo) queda a ese N, y lo que se carga o importa
+**después** lo hereda (status: `downsampled ×N → …`). Cada experimento guarda sus datos tal
+como se cargaron (`_src_*`), así que **`N = 1` restaura** sin recargar; `downsample()`
+siempre parte de ellos, no de la vista anterior.
+
+**Números de muestra originales.** `PcrExperiment.idx` guarda el número de muestra
+original de cada muestra mostrada. Los segmentos (`ia`, `ib`), la ventana «Show samples»,
+el punto A pendiente y el eje sintético legado (`idx · dt`) usan esa numeración, nunca la
+posición en la curva reducida: así el mismo segmento y la misma ventana valen a cualquier
+N. `exp.pos(sample)` y `exp.span(lo, hi)` traducen a posiciones. Apply descarta un punto A
+pendiente (podría caer en una muestra descartada).
+
+**Rastro en el export.** La columna `i` de `samples` es el número original (con saltos de
+N); `meta` guarda el **factor acumulado** por experimento: un export ×5 importado y
+reducido con N=2 queda ×10 (`ds_source × ds_n`). El nombre sugerido lleva `_ds<k>` con el
+mayor factor; Import avisa `downsampled ×k`; el árbol muestra `×k` junto al conteo. Un
+export reducido **no se recupera**: `N = 1` vuelve a lo que trae el archivo, no a la
+corrida completa.
+
+**Validación.** N tiene que ser un entero ≥ 1 (`abc`, `0`, `2.5`, `inf` → mensaje en el
+status y no cambia nada). Un N ≥ al tamaño de la corrida más grande se rechaza porque solo
+dejaría la primera y la última muestra.
+
+**Medido (30/11/2026).** Export del 26/10 (2 corridas, 76 010 muestras): bundle 5.76 MB →
+columnas 3.41 MB a N=1 (round-trip exacto) → **0.72 MB a N=5** (15 211 muestras), con las
+tasas de todos los segmentos idénticas. Export del 09/11 (13 corridas, 605 712 muestras):
+bundle **44.17 MB → 25.70 MB** en columnas a N=1 → **5.36 MB a N=5** (121 156 muestras;
+export en 3 s). Importar ese bundle viejo tarda ~94 s en Windows: es el costo de leer
+1.8 M filas como texto, no del submuestreo. Corrida Newn4 130627 a N=7: 64 185 → 9 173
+muestras, misma tasa del segmento y misma ventana.
+
 ## Orden de decisiones nuevas
 
 - **Rol del secundario:** overlay de solo lectura (no se pican segmentos ni tasas sobre él).
@@ -297,6 +373,10 @@ instrumento regula es la que define las tasas de calentamiento/enfriamiento).
   es vista, no estado del experimento.
 - **Toolbar de matplotlib:** fijo fuera del área con scroll, no colgado del canvas —
   alcanzable desde cualquier posición de scroll a cambio de ~35 px permanentes (§4.3).
+- **Submuestreo (30/11/2026, §9):** manual y en el análisis, nunca al guardar la corrida;
+  factor N (no Δt); solo muestras reales; extremos de segmento forzados; N global que
+  hereda lo cargado después; numeración original para segmentos y ventana; Export = lo que
+  se ve, en columnas; Import lee también el `bundle` viejo.
 
 __author__ = "Edisson A. Naula"
 __date__ = "2026-07-08"

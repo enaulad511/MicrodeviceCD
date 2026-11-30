@@ -10,7 +10,7 @@ Leyenda:
 - **DEV**: código o decisión, sin equipo.
 - Prioridad: ⬆ alta, ➖ media, ⬇ baja.
 
-Actualizado: 26/10/2026.
+Actualizado: 27/11/2026.
 
 ## Preparación común antes de cualquier prueba en el equipo
 
@@ -62,8 +62,7 @@ Los dos primeros pasos se repiten cada vez que haya código local sin subir.
 
 ## Electroquímica (EmStat)
 
-- [ ] ⬆ HW — **Seguridad:**
-  - `ABORT` apaga la celda (`clean=true`);
+- [~] ⬆ HW — **Seguridad:** `ABORT` apaga la celda, validado (usuario, 27/11/2026). Falta:
   - el dead-man actúa al matar el host;
   - un fin normal no dispara un ABORT espurio;
   - mapeo canal MCP → electrodo real.
@@ -178,4 +177,4 @@ Los dos primeros pasos se repiten cada vez que haya código local sin subir.
   [mlx90614_emisividad.md](mlx90614_emisividad.md) §6).
 
 __author__ = "Edisson A. Naula"
-__date__ = "$ 26/10/2026 $"
+__date__ = "$ 27/11/2026 $"

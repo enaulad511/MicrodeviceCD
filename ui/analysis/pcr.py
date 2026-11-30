@@ -11,7 +11,6 @@ from matplotlib.figure import Figure
 from templates.utils import experiment_dir
 from templates.xlsx_io import (
     XLSX_FILETYPES,
-    read_sheet_text,
     read_sheets_text,
     write_workbook,
     xlsx_path,
@@ -63,7 +62,11 @@ PLOT_FIG_W_IN = 8.0
 
 
 class PcrSegment:
-    """Un tramo de dos puntos (por índice de muestra) sobre la curva de temperatura.
+    """Un tramo de dos puntos (por número de muestra) sobre la curva de temperatura.
+
+    `ia`/`ib` son números de muestra **originales** de la corrida (`PcrExperiment.idx`),
+    no posiciones en la curva mostrada: así el segmento es el mismo a cualquier factor
+    de submuestreo (docs/pcr_analisis.md §9).
 
     La tasa se deriva del eje temporal del experimento: rate = ΔT / Δt [°C/s], donde
     Δt sale del tiempo real medido (t_s) o, en archivos viejos, del dt sintético.
@@ -76,6 +79,15 @@ class PcrSegment:
         self.ib = int(ib)
 
 
+def _pos_of(idx, sample):
+    """Posición de `sample` en el arreglo ordenado de números de muestra `idx`, o None
+    si esa muestra no está (descartada por el submuestreo o fuera de la corrida)."""
+    p = int(np.searchsorted(idx, sample))
+    if p < idx.size and int(idx[p]) == sample:
+        return p
+    return None
+
+
 class PcrExperiment:
     """Una corrida PCR: serie de temperatura (densa) + fotodetector por ciclo.
 
@@ -86,32 +98,112 @@ class PcrExperiment:
     en el mismo eje sigan siendo cada una honesta. Ver docs/pcr_eje_tiempo.md.
 
     Los segmentos de tasa se pican a mano sobre la curva de temperatura y se guardan
-    como pares de **índices** (no de tiempos), así que los bundles exportados antes de
-    este cambio siguen importando igual.
+    como pares de **números de muestra** (no de tiempos), así que los bundles exportados
+    antes de este cambio siguen importando igual.
+
+    Submuestreo (docs/pcr_analisis.md §9): los datos tal como se cargaron quedan en
+    `_src_*` y nunca se tocan; `temps`/`temps_secondary`/`times`/`idx` son la **vista**
+    al factor vigente (`downsample`). `idx` es el número de muestra original de cada
+    muestra mostrada: `arange(n)` en una corrida completa, con saltos en una reducida.
     """
 
-    def __init__(self, name, temps, photo=None, temps_secondary=None, times=None):
+    def __init__(
+        self, name, temps, photo=None, temps_secondary=None, times=None, idx=None, ds_source=1
+    ):
         self.name = name
-        self.temps = np.asarray(temps, dtype=float)
+        src_t = np.asarray(temps, dtype=float)
+        n = src_t.size
+        self._src_temps = src_t
         # Eje temporal real (s desde el inicio de la corrida), alineado por muestra
-        # con `temps`. Vacío = corrida sin t_s (CSV viejo) → eje sintético.
-        self.times = np.asarray(times if times is not None else [], dtype=float)
+        # con `temps`. Vacío = corrida sin t_s (CSV viejo) → eje sintético. Nunca más
+        # largo que la curva (la siembra en vivo puede llevar una muestra de más).
+        self._src_times = np.asarray(times if times is not None else [], dtype=float)[:n]
         # Canal secundario del par (overlay de solo lectura, ver docs/pcr_analisis.md
         # §8): se dibuja tenue junto al primario pero NO participa del picado de
         # segmentos ni de las tasas. Vacío = corrida de 1 canal (CSV viejo / sin par).
-        self.temps_secondary = np.asarray(
+        self._src_temps2 = np.asarray(
             temps_secondary if temps_secondary is not None else [], dtype=float
+        )[:n]
+        self._src_idx = (
+            np.arange(n, dtype=np.int64) if idx is None else np.asarray(idx, dtype=np.int64)[:n]
         )
+        # Factor que ya traían los datos fuente (un export reducido importado); el
+        # factor de la pestaña se aplica encima → `ds_factor` es el acumulado.
+        self.ds_source = max(1, int(ds_source))
+        self.ds_n = 1
+        self.temps = self._src_temps
+        self.times = self._src_times
+        self.temps_secondary = self._src_temps2
+        self.idx = self._src_idx
         self.photo = np.asarray(photo if photo is not None else [], dtype=float)
         self.visible = True
         self.segments = []  # list[PcrSegment]
+
+    @property
+    def source_size(self):
+        """Muestras de temperatura tal como se cargaron (antes del submuestreo)."""
+        return self._src_temps.size
+
+    @property
+    def ds_factor(self):
+        """Factor de submuestreo acumulado respecto de la corrida original."""
+        return self.ds_source * self.ds_n
+
+    def last_sample(self):
+        """Número de muestra original de la última muestra, o -1 si no hay curva."""
+        return int(self._src_idx[-1]) if self._src_idx.size else -1
+
+    def downsample(self, n):
+        """Submuestreo: conserva 1 de cada `n` muestras reales de los datos fuente,
+        empezando por la primera, más la última y los extremos A/B de cada segmento
+        (para que las tasas no cambien con N). Sin filtro ni promedio: cada valor que
+        queda es una muestra medida. `n = 1` restaura la resolución completa."""
+        n = max(1, int(n))
+        self.ds_n = n
+        size = self._src_temps.size
+        if n == 1 or size == 0:
+            keep = None
+        else:
+            mask = np.zeros(size, dtype=bool)
+            mask[::n] = True
+            mask[-1] = True
+            for seg in self.segments:
+                for sample in (seg.ia, seg.ib):
+                    p = _pos_of(self._src_idx, sample)
+                    if p is not None:
+                        mask[p] = True
+            keep = np.flatnonzero(mask)
+        if keep is None:
+            self.temps = self._src_temps
+            self.times = self._src_times
+            self.temps_secondary = self._src_temps2
+            self.idx = self._src_idx
+            return
+        self.temps = self._src_temps[keep]
+        self.idx = self._src_idx[keep]
+        # Secundario y tiempo pueden ser más cortos que la curva: se conservan las
+        # mismas posiciones que caen dentro de cada serie, y siguen alineados por
+        # posición con `temps` (keep está ordenado).
+        self.times = self._src_times[keep[keep < self._src_times.size]]
+        self.temps_secondary = self._src_temps2[keep[keep < self._src_temps2.size]]
+
+    def pos(self, sample):
+        """Posición en la curva mostrada del número de muestra `sample`, o None."""
+        return _pos_of(self.idx, sample)
+
+    def span(self, lo, hi):
+        """Posiciones [pa, pb) de las muestras mostradas con número en [lo, hi]."""
+        pa = int(np.searchsorted(self.idx, lo, side="left"))
+        pb = int(np.searchsorted(self.idx, hi, side="right"))
+        return pa, pb
 
     def xs(self, dt, n=None):
         """Eje X en segundos de las primeras `n` muestras (por defecto, toda la curva).
 
         Devuelve el tiempo REAL medido cuando el experimento lo trae (columna `t_s` o
-        corrida en vivo); si no, lo sintetiza con el `dt` global de la pestaña. Este es
-        el único punto donde se decide entre uno y otro.
+        corrida en vivo); si no, lo sintetiza con el `dt` global de la pestaña a partir
+        del número de muestra original (`idx · dt`), así que también vale para una
+        curva submuestreada. Este es el único punto donde se decide entre uno y otro.
         """
         if n is None:
             n = self.temps.size
@@ -120,19 +212,19 @@ class PcrExperiment:
                 return self.times[:n]
             # Defensivo: serie de tiempo más corta que la curva. El loader alinea las
             # series, así que no debería pasar; se completa para no romper el dibujo.
-            pad = self.times[-1] + dt * np.arange(1, n - self.times.size + 1)
+            k = self.times.size
+            pad = self.times[-1] + dt * (self.idx[k:n] - self.idx[k - 1])
             return np.concatenate([self.times, pad])
-        return np.arange(n) * dt
+        return self.idx[:n] * dt
 
     def seg_metrics(self, seg, dt):
         """(t_a, t_b, T_a, T_b, dT, dt_s, rate) o None si los índices no son válidos."""
-        n = self.temps.size
-        ia, ib = seg.ia, seg.ib
-        if n == 0 or not (0 <= ia < n) or not (0 <= ib < n) or ia == ib:
+        pa, pb = self.pos(seg.ia), self.pos(seg.ib)
+        if pa is None or pb is None or pa == pb:
             return None
-        xs = self.xs(dt, n)
-        t_a, t_b = float(xs[ia]), float(xs[ib])
-        t_from, t_to = float(self.temps[ia]), float(self.temps[ib])
+        xs = self.xs(dt)
+        t_a, t_b = float(xs[pa]), float(xs[pb])
+        t_from, t_to = float(self.temps[pa]), float(self.temps[pb])
         d_temp = t_to - t_from
         d_time = t_b - t_a
         rate = d_temp / d_time if d_time != 0 else float("nan")
@@ -164,6 +256,9 @@ class PcrAnalysisFrame(ttk.Frame):
         self._pending_exp: "PcrExperiment | None" = None
         self._temp_lines = {}  # id(exp) → Line2D (para snapping del pick)
         self._rename_entry: "ttk.Entry | None" = None
+        # Factor de submuestreo APLICADO (global, decisión §9): lo escrito en el campo
+        # sin Apply no cuenta. Lo que se carga o importa después lo hereda.
+        self._ds_n = 1
 
         self._build_ui()
         self.dt_var.set(f"{self._default_dt():.9g}")
@@ -220,6 +315,18 @@ class PcrAnalysisFrame(ttk.Frame):
         ).pack(side=ttk.LEFT)
         self.view_var.trace_add("write", lambda *_a: self._redraw())
 
+        # Submuestreo (global, manual): conserva 1 de cada N muestras reales de todas
+        # las corridas cargadas; Export escribe lo que se ve. N = 1 restaura (los datos
+        # completos siguen en memoria). Ver docs/pcr_analisis.md §9.
+        ttk.Label(toolbar_b, text="Downsample N:").pack(side=ttk.LEFT, padx=(12, 4))
+        self.ds_var = ttk.StringVar(value="1")
+        ds_entry = ttk.Entry(toolbar_b, textvariable=self.ds_var, width=5)
+        ds_entry.pack(side=ttk.LEFT)
+        ds_entry.bind("<Return>", lambda _e: self._apply_downsample())
+        ttk.Button(
+            toolbar_b, text="↻ Apply", bootstyle="secondary-outline", command=self._apply_downsample
+        ).pack(side=ttk.LEFT, padx=(4, 0))
+
         # --- Toolbar fila 2: dt global + vista (ventana de muestras, secundario) ---
         toolbar2 = ttk.Frame(self)
         toolbar2.pack(side=ttk.TOP, fill=ttk.X, padx=6, pady=(0, 6))
@@ -253,8 +360,8 @@ class PcrAnalysisFrame(ttk.Frame):
         ).pack(side=ttk.LEFT, padx=(4, 0))
 
         # Overlay del canal secundario (global, solo vista): una sola bandera para
-        # todos los experimentos. Los datos se conservan y se siguen exportando en
-        # el bundle ("temp2"); esto solo decide si se dibuja.
+        # todos los experimentos. Los datos se conservan y se siguen exportando
+        # (columna `temp2` de `samples`); esto solo decide si se dibuja.
         self.show_secondary = ttk.BooleanVar(value=True)
         ttk.Checkbutton(
             toolbar2,
@@ -491,11 +598,11 @@ class PcrAnalysisFrame(ttk.Frame):
             return
         base = getattr(pcr, "active_project_name", None) or "last_run"
         name = self._unique_name(f"{base} (live)")
-        self.experiments.append(
-            PcrExperiment(
-                name=name, temps=temps, photo=photo, temps_secondary=temps2, times=times
-            )
+        exp = PcrExperiment(
+            name=name, temps=temps, photo=photo, temps_secondary=temps2, times=times
         )
+        exp.downsample(self._ds_n)
+        self.experiments.append(exp)
 
     def _default_dt(self):
         # dt por defecto para experimentos SIN tiempo real: la cadencia nominal del
@@ -512,10 +619,11 @@ class PcrAnalysisFrame(ttk.Frame):
             return PCR_LEGACY_DT_S
 
     def _window(self):
-        """Ventana de muestras global (solo vista) → (lo, hi) índices inclusivos, o
-        (None, None) para rango completo. En blanco = completo; se recorta a la
-        longitud máxima entre experimentos visibles; entradas inválidas o lo>=hi →
-        completo (no se descartan datos, solo se recorta la vista)."""
+        """Ventana de muestras global (solo vista) → (lo, hi) números de muestra
+        ORIGINALES inclusivos, o (None, None) para rango completo: a cualquier factor de
+        submuestreo muestra el mismo tramo de la corrida. En blanco = completo; se
+        recorta a la última muestra entre experimentos visibles; entradas inválidas o
+        lo>=hi → completo (no se descartan datos, solo se recorta la vista)."""
 
         def _parse(var):
             s = var.get().strip()
@@ -530,17 +638,64 @@ class PcrAnalysisFrame(ttk.Frame):
         end = _parse(self.win_end_var)
         if start is None and end is None:
             return (None, None)
-        nmax = max(
-            (e.temps.size for e in self.experiments if e.visible and e.temps.size),
-            default=0,
+        last = max(
+            (e.last_sample() for e in self.experiments if e.visible and e.temps.size),
+            default=-1,
         )
-        if nmax == 0:
+        if last < 0:
             return (None, None)
         lo = 0 if start is None else max(0, start)
-        hi = (nmax - 1) if end is None else min(nmax - 1, end)
+        hi = last if end is None else min(last, end)
         if lo >= hi:
             return (None, None)
         return (lo, hi)
+
+    def _apply_downsample(self):
+        """Aplica el factor N del campo a TODAS las corridas cargadas (submuestreo,
+        docs/pcr_analisis.md §9). Es la única vía por la que cambia `_ds_n`: un N
+        inválido deja todo como estaba y lo dice en el status."""
+        raw = self.ds_var.get().strip()
+        try:
+            v = float(raw)
+            n = int(v) if v.is_integer() else 0
+        except (ValueError, TypeError, OverflowError):
+            n = 0
+        if n < 1:
+            self.ds_var.set(str(self._ds_n))
+            self._set_status(f"Downsample N must be a whole number ≥ 1 (got '{raw}').")
+            return
+        largest = max((e.source_size for e in self.experiments), default=0)
+        if n > 1 and largest and n >= largest:
+            self.ds_var.set(str(self._ds_n))
+            self._set_status(
+                f"N={n} would keep only the first and last sample "
+                f"(largest run has {largest} samples)."
+            )
+            return
+        self.ds_var.set(str(n))
+        self._ds_n = n
+        # El punto A pendiente puede caer en una muestra que se descarta.
+        self._pending_ia = None
+        self._pending_exp = None
+        for exp in self.experiments:
+            exp.downsample(n)
+        self._refresh_tree()
+        self._redraw()
+        runs = [e for e in self.experiments if e.source_size]
+        if not runs:
+            self._set_status(
+                "Full resolution." if n == 1
+                else f"Downsample N={n} set: runs loaded or imported next inherit it."
+            )
+            return
+        before = sum(e.source_size for e in runs)
+        after = sum(e.temps.size for e in runs)
+        if n == 1:
+            self._set_status(f"Full resolution: {after} samples in {len(runs)} run(s).")
+        else:
+            self._set_status(
+                f"Downsampled ×{n}: {before} → {after} samples in {len(runs)} run(s)."
+            )
 
     def _apply_window(self):
         self._redraw()
@@ -569,7 +724,8 @@ class PcrAnalysisFrame(ttk.Frame):
         self._tree_ref = {}
         for exp in self.experiments:
             mark = "👁" if exp.visible else "🚫"
-            info = f"{exp.temps.size}t · {exp.photo.size}c {mark}"
+            ds = f" ×{exp.ds_factor}" if exp.ds_factor > 1 else ""
+            info = f"{exp.temps.size}t{ds} · {exp.photo.size}c {mark}"
             iid = self.tree_curves.insert("", ttk.END, text=exp.name, values=(info,))
             self._tree_ref[iid] = ("exp", exp)
 
@@ -614,15 +770,19 @@ class PcrAnalysisFrame(ttk.Frame):
                 self.ax_temp.plot([t_a, t_b], [T_a, T_b], color=col, linewidth=2.2, alpha=0.9, zorder=5)
                 self.ax_temp.scatter([t_a, t_b], [T_a, T_b], color=col, s=28, zorder=6)
         # Marcador del punto A pendiente (primer clic a la espera del segundo).
+        pend_pos = (
+            self._pending_exp.pos(self._pending_ia)
+            if self._pending_exp is not None and self._pending_ia is not None
+            else None
+        )
         if (
             self.ax_temp is not None
-            and self._pending_ia is not None
             and self._pending_exp is not None
             and self._pending_exp.visible
-            and 0 <= self._pending_ia < self._pending_exp.temps.size
+            and pend_pos is not None
         ):
-            xa = float(self._pending_exp.xs(dt)[self._pending_ia])
-            ya = float(self._pending_exp.temps[self._pending_ia])
+            xa = float(self._pending_exp.xs(dt)[pend_pos])
+            ya = float(self._pending_exp.temps[pend_pos])
             self.ax_temp.scatter([xa], [ya], marker="x", color="black", s=90, zorder=7)
         if any_t:
             leg = self.ax_temp.legend(loc="best", fontsize=7, ncol=2)
@@ -642,7 +802,10 @@ class PcrAnalysisFrame(ttk.Frame):
             for exp in self.experiments:
                 if not exp.visible or exp.temps.size == 0:
                     continue
-                sl = exp.temps[lo : hi + 1]
+                # lo/hi son números de muestra originales → posiciones en la curva
+                # mostrada (con submuestreo no coinciden).
+                pa, pb = exp.span(lo, hi)
+                sl = exp.temps[pa:pb]
                 if sl.size:
                     ymins.append(float(sl.min()))
                     ymaxs.append(float(sl.max()))
@@ -650,8 +813,8 @@ class PcrAnalysisFrame(ttk.Frame):
                     # cada experimento tiene su propia base de tiempo: el rango visible
                     # es la unión de los tramos [lo, hi] de cada curva.
                     xe = exp.xs(dt)
-                    xlos.append(float(xe[lo]))
-                    xhis.append(float(xe[min(hi, exp.temps.size - 1)]))
+                    xlos.append(float(xe[pa]))
+                    xhis.append(float(xe[pb - 1]))
             if xlos and max(xhis) > min(xlos):
                 self.ax_temp.set_xlim(min(xlos), max(xhis))
             if ymins:
@@ -697,7 +860,11 @@ class PcrAnalysisFrame(ttk.Frame):
                 if m is None:
                     continue
                 rate = m[6]
-                lo, hi = (seg.ia, seg.ib) if seg.ia <= seg.ib else (seg.ib, seg.ia)
+                # seg_metrics ya validó que ambos extremos están en la curva mostrada.
+                pa, pb = exp.pos(seg.ia), exp.pos(seg.ib)
+                if pa is None or pb is None:
+                    continue
+                lo, hi = (pa, pb) if pa <= pb else (pb, pa)
                 ys = exp.temps[lo : hi + 1]
                 xe = exp.xs(dt)
                 xs = xe[lo : hi + 1] - xe[lo]
@@ -867,15 +1034,15 @@ class PcrAnalysisFrame(ttk.Frame):
         if n == 0 or self.ax_temp is None:
             return None
         xs = exp.xs(self._dt(), n)
-        idxs = np.arange(n)
+        idxs = np.arange(n)  # posiciones en la curva mostrada
         # Con ventana activa el picado se restringe a las muestras visibles para que
         # A/B caigan sobre lo que se ve en la región ampliada.
         lo, hi = self._window()
         if lo is not None and hi is not None:
-            mask = (idxs >= lo) & (idxs <= min(hi, n - 1))
-            if not mask.any():
+            pa, pb = exp.span(lo, hi)
+            if pa >= pb:
                 return None
-            idxs = idxs[mask]
+            idxs = idxs[pa:pb]
         try:
             pts = self.ax_temp.transData.transform(
                 np.column_stack([xs[idxs], exp.temps[idxs]])
@@ -883,7 +1050,8 @@ class PcrAnalysisFrame(ttk.Frame):
         except Exception:
             return None
         d = np.hypot(pts[:, 0] - event.x, pts[:, 1] - event.y)
-        return int(idxs[int(np.argmin(d))])
+        # Se devuelve el número de muestra ORIGINAL (lo que guarda PcrSegment).
+        return int(exp.idx[idxs[int(np.argmin(d))]])
 
     def _on_add_click(self, event):
         try:
@@ -1156,14 +1324,17 @@ class PcrAnalysisFrame(ttk.Frame):
         else:
             photo_note = "; no photodetector sheet"
         name = self._unique_name(os.path.splitext(base)[0].replace("_pcr_data", ""))
-        self.experiments.append(
-            PcrExperiment(
-                name=name, temps=temps, photo=photo, temps_secondary=temps2, times=times
-            )
+        exp = PcrExperiment(
+            name=name, temps=temps, photo=photo, temps_secondary=temps2, times=times
         )
+        # Hereda el factor vigente de la pestaña (§9): todo lo que se ve está al mismo N.
+        exp.downsample(self._ds_n)
+        self.experiments.append(exp)
         self._refresh_tree()
         self._redraw()
         sec_note = f"; +secondary {len(temps2)}" if temps2 else ""
+        if self._ds_n > 1:
+            sec_note += f"; downsampled ×{self._ds_n} → {exp.temps.size}"
         # Se avisa cuál de los dos ejes se está usando: en un CSV viejo las tasas
         # dependen del campo "Legacy dt" y eso tiene que ser visible, no implícito.
         t_note = (
@@ -1177,40 +1348,57 @@ class PcrAnalysisFrame(ttk.Frame):
 
     # --------------------------------------------------------- Export / Import
     def export_results(self):
-        """Exporta UN libro: hoja `bundle` re-importable (temperatura + fotodetector + dt
-        + segmentos) y hoja `rates` con el resumen de tasas legible (decisión Q10)."""
+        """Exporta UN libro re-importable con **lo que se ve** (al factor de submuestreo
+        vigente, §9), en columnas:
+
+        - `samples`: una fila por muestra de temperatura — número de muestra ORIGINAL
+          (`i`), primario, secundario y tiempo real (vacíos si la corrida no los trae).
+        - `photo`: Δ del fotodetector por ciclo (nunca se submuestrea).
+        - `segments`: extremos A/B en números de muestra originales.
+        - `meta`: `dt` legado, ventana de muestras y factor acumulado por corrida (su
+          orden es el de los experimentos).
+        - `rates`: resumen legible de tasas (no se reimporta).
+
+        Reemplaza a la hoja `bundle` de formato largo (3 filas por muestra), que pesaba
+        ~3× más; Import sigue leyéndola. Ver docs/pcr_analisis.md §7 y §9."""
         if not self.experiments:
             self._set_status("Nothing to export.")
             return
+        factor_max = max(e.ds_factor for e in self.experiments)
+        suffix = f"_ds{factor_max}" if factor_max > 1 else ""
         path = asksaveasfilename(
             title="Export PCR analysis",
             defaultextension=".xlsx",
-            initialfile=f"pcr_analysis_{time.strftime('%Y%m%d_%H%M')}.xlsx",
+            initialfile=f"pcr_analysis_{time.strftime('%Y%m%d_%H%M')}{suffix}.xlsx",
             filetypes=XLSX_FILETYPES,
         )
         if not path:
             return
         path = xlsx_path(path)
         dt = self._dt()
-        bundle: list[list] = [
-            ["record", "experiment", "i", "a", "b", "value"],
-            ["dt", None, None, None, None, dt],
-        ]
+        meta: list[list] = [["key", "experiment", "value"], ["dt", None, dt]]
         lo, hi = self._window()
         if lo is not None and hi is not None:
-            bundle.append(["window", None, None, lo, hi, None])
+            meta.append(["window_lo", None, lo])
+            meta.append(["window_hi", None, hi])
+        samples: list[list] = [["experiment", "i", "temp", "temp2", "time"]]
+        photo: list[list] = [["experiment", "i", "value"]]
+        segments: list[list] = [["experiment", "ia", "ib"]]
+        n_samples = 0
         for exp in self.experiments:
-            bundle.extend(["temp", exp.name, i, None, None, v] for i, v in enumerate(exp.temps))
-            # Overlay secundario (solo lectura): registro 'temp2' para round-trip.
-            # Exports sin él → import sin overlay.
-            bundle.extend(
-                ["temp2", exp.name, i, None, None, v] for i, v in enumerate(exp.temps_secondary)
-            )
-            # Eje temporal real: registro 'time' para round-trip. Sin él, el
-            # experimento importado cae al dt legado.
-            bundle.extend(["time", exp.name, i, None, None, v] for i, v in enumerate(exp.times))
-            bundle.extend(["photo", exp.name, i, None, None, v] for i, v in enumerate(exp.photo))
-            bundle.extend(["segment", exp.name, None, seg.ia, seg.ib, None] for seg in exp.segments)
+            meta.append(["factor", exp.name, exp.ds_factor])
+            # Secundario y tiempo pueden faltar (corrida de 1 canal / CSV viejo) o ser
+            # más cortos: la celda queda vacía y el import corta la serie ahí.
+            t2 = exp.temps_secondary.tolist()
+            tm = exp.times.tolist()
+            n2, nt = len(t2), len(tm)
+            for k, (i, v) in enumerate(zip(exp.idx.tolist(), exp.temps.tolist())):
+                samples.append(
+                    [exp.name, i, v, t2[k] if k < n2 else None, tm[k] if k < nt else None]
+                )
+            n_samples += exp.temps.size
+            photo.extend([exp.name, i, v] for i, v in enumerate(exp.photo.tolist()))
+            segments.extend([exp.name, seg.ia, seg.ib] for seg in exp.segments)
 
         rates: list[list] = [
             [
@@ -1236,39 +1424,194 @@ class PcrAnalysisFrame(ttk.Frame):
                 rates.append([exp.name, "mean_cooling", "cooling", *blank, float(np.mean(cools))])
                 rates.append([exp.name, "std_cooling", "cooling", *blank, float(np.std(cools))])
         try:
-            write_workbook(path, {"bundle": bundle, "rates": rates})
+            write_workbook(
+                path,
+                {"samples": samples, "photo": photo, "segments": segments, "meta": meta, "rates": rates},
+            )
         except Exception as e:
             self._set_status(f"Export error: {e}")
             return
+        ds_note = f", downsampled up to ×{factor_max}" if factor_max > 1 else ""
         self._set_status(
-            f"Exported {len(self.experiments)} experiment(s) → {os.path.basename(path)}."
+            f"Exported {len(self.experiments)} experiment(s) ({n_samples} samples{ds_note})"
+            f" → {os.path.basename(path)}."
         )
 
     def import_analysis(self):
-        """Importa la hoja `bundle` de un export_results: reconstruye múltiples
-        experimentos con sus segmentos y el dt global (decisión Q10)."""
+        """Importa un export_results y reconstruye sus experimentos con segmentos, dt y
+        ventana. Acepta el formato en columnas (hoja `samples`, §9) y el `bundle` de
+        formato largo de los exports anteriores (y de tools/csv_to_xlsx.py). Lo
+        importado hereda el factor de submuestreo vigente de la pestaña."""
         path = askopenfilename(
             title="Select PCR analysis export",
             filetypes=XLSX_FILETYPES,
         )
         if not path:
             return
+        try:
+            sheets = read_sheets_text(path)
+        except Exception as e:
+            self._set_status(f"Import error: {e}")
+            return
+        if "samples" in sheets:
+            parsed = self._parse_columnar(sheets)
+        elif sheets.get("bundle"):
+            parsed = self._parse_bundle(sheets["bundle"])
+        else:
+            self._set_status("Not a PCR analysis export (missing 'samples' or 'bundle' sheet).")
+            return
+        if parsed is None:
+            return
+        data, order, dt_val, win_lo, win_hi = parsed
+        if not order:
+            self._set_status("No experiments parsed from file.")
+            return
+        added = 0
+        for name in order:
+            d = data[name]
+            exp = PcrExperiment(
+                name=self._unique_name(name),
+                temps=d["temps"],
+                photo=d["photo"],
+                temps_secondary=d["temps2"],
+                times=d["times"],
+                idx=d["idx"],
+                ds_source=d["factor"],
+            )
+            for ia, ib in d["segs"]:
+                exp.segments.append(PcrSegment(ia, ib))
+            exp.downsample(self._ds_n)
+            self.experiments.append(exp)
+            added += 1
+        if dt_val and dt_val > 0:
+            self.dt_var.set(f"{dt_val:.9g}")
+        if win_lo is not None and win_hi is not None and 0 <= win_lo < win_hi:
+            self.win_start_var.set(str(win_lo))
+            self.win_end_var.set(str(win_hi))
+        self._refresh_tree()
+        self._redraw()
+        file_factor = max(data[n]["factor"] for n in order)
+        note = f" (downsampled ×{file_factor})" if file_factor > 1 else ""
+        if self._ds_n > 1:
+            note += f"; tab N={self._ds_n} applied on top"
+        self._set_status(
+            f"Imported {added} experiment(s) from {os.path.basename(path)}{note}."
+        )
+
+    @staticmethod
+    def _new_entry():
+        return {
+            "idx": [], "temps": [], "temps2": [], "times": [],
+            "photo": [], "segs": [], "factor": 1,
+        }
+
+    @staticmethod
+    def _prefix(values):
+        """Serie hasta el primer hueco (None): secundario/tiempo ausentes o más cortos
+        que la curva quedan como la serie corta que `PcrExperiment` ya tolera."""
+        out = []
+        for v in values:
+            if v is None:
+                break
+            out.append(v)
+        return out
+
+    def _parse_columnar(self, sheets):
+        """Export en columnas (§9) → (data, order, dt, win_lo, win_hi). Columnas por
+        NOMBRE de encabezado; `i` es el número de muestra original."""
+
+        def table(name):
+            rows = sheets.get(name) or []
+            if not rows:
+                return {}, []
+            return {h.strip(): k for k, h in enumerate(rows[0])}, rows[1:]
+
+        def cell(row, col, key):
+            k = col.get(key)
+            return row[k].strip() if k is not None and k < len(row) else ""
+
+        def num(text):
+            if text == "":
+                return None
+            try:
+                return float(text)
+            except (ValueError, TypeError):
+                return None
+
+        data, order = {}, []
+
+        def entry(name):
+            if name not in data:
+                data[name] = self._new_entry()
+                order.append(name)
+            return data[name]
+
+        dt_val = win_lo = win_hi = None
+        col, rows = table("meta")
+        for row in rows:
+            key = cell(row, col, "key")
+            v = num(cell(row, col, "value"))
+            if key == "dt":
+                dt_val = v
+            elif key == "window_lo" and v is not None:
+                win_lo = int(v)
+            elif key == "window_hi" and v is not None:
+                win_hi = int(v)
+            elif key == "factor":
+                name = cell(row, col, "experiment")
+                if name:
+                    entry(name)["factor"] = max(1, int(v)) if v is not None and v >= 1 else 1
+
+        col, rows = table("samples")
+        per_exp = {}
+        for row in rows:
+            name = cell(row, col, "experiment")
+            i, t = num(cell(row, col, "i")), num(cell(row, col, "temp"))
+            if not name or i is None or t is None:
+                continue
+            entry(name)
+            per_exp.setdefault(name, []).append(
+                (int(i), t, num(cell(row, col, "temp2")), num(cell(row, col, "time")))
+            )
+        for name, recs in per_exp.items():
+            recs.sort(key=lambda r: r[0])
+            d = data[name]
+            d["idx"] = [r[0] for r in recs]
+            d["temps"] = [r[1] for r in recs]
+            d["temps2"] = self._prefix(r[2] for r in recs)
+            d["times"] = self._prefix(r[3] for r in recs)
+
+        col, rows = table("photo")
+        photos = {}
+        for row in rows:
+            name = cell(row, col, "experiment")
+            i, v = num(cell(row, col, "i")), num(cell(row, col, "value"))
+            if name and i is not None and v is not None:
+                entry(name)
+                photos.setdefault(name, []).append((int(i), v))
+        for name, recs in photos.items():
+            data[name]["photo"] = [v for _i, v in sorted(recs)]
+
+        col, rows = table("segments")
+        for row in rows:
+            name = cell(row, col, "experiment")
+            ia, ib = num(cell(row, col, "ia")), num(cell(row, col, "ib"))
+            if name and ia is not None and ib is not None:
+                entry(name)["segs"].append((int(ia), int(ib)))
+        return data, order, dt_val, win_lo, win_hi
+
+    def _parse_bundle(self, rows):
+        """`bundle` de formato largo (exports anteriores a §9) → mismo resultado que
+        `_parse_columnar`. Su `i` era la posición en la curva completa, que coincide
+        con el número de muestra original."""
         dt_val = None
         win_lo = win_hi = None
         temps, temps2, photos, segs, order = {}, {}, {}, {}, []
         times = {}
-        try:
-            rows = read_sheet_text(path, "bundle")
-        except Exception as e:
-            self._set_status(f"Import error: {e}")
-            return
-        if not rows:
-            self._set_status("Not a PCR analysis export (missing 'bundle' sheet).")
-            return
         header = [h.strip() for h in rows[0]]
         if "record" not in header:
             self._set_status("Not a PCR analysis export (missing 'record' column).")
-            return
+            return None
         col = {n: i for i, n in enumerate(header)}
 
         def cell(row, key):
@@ -1327,33 +1670,21 @@ class PcrAnalysisFrame(ttk.Frame):
                     segs[name].append((int(float(cell(row, "a"))), int(float(cell(row, "b")))))
                 except (ValueError, TypeError):
                     pass
-        if not order:
-            self._set_status("No experiments parsed from file.")
-            return
-        added = 0
+        data = {}
         for name in order:
             tmap, pmap, t2map = temps[name], photos[name], temps2[name]
             xmap = times.get(name, {})
-            tarr = [tmap[k] for k in sorted(tmap)]
-            parr = [pmap[k] for k in sorted(pmap)]
-            t2arr = [t2map[k] for k in sorted(t2map)]
-            xarr = [xmap[k] for k in sorted(xmap)]
-            uname = self._unique_name(name)
-            exp = PcrExperiment(
-                name=uname, temps=tarr, photo=parr, temps_secondary=t2arr, times=xarr
-            )
-            for ia, ib in segs[name]:
-                exp.segments.append(PcrSegment(ia, ib))
-            self.experiments.append(exp)
-            added += 1
-        if dt_val and dt_val > 0:
-            self.dt_var.set(f"{dt_val:.9g}")
-        if win_lo is not None and win_hi is not None and 0 <= win_lo < win_hi:
-            self.win_start_var.set(str(win_lo))
-            self.win_end_var.set(str(win_hi))
-        self._refresh_tree()
-        self._redraw()
-        self._set_status(f"Imported {added} experiment(s) from {os.path.basename(path)}.")
+            keys = sorted(tmap)
+            d = self._new_entry()
+            d["idx"] = keys
+            d["temps"] = [tmap[k] for k in keys]
+            # Alineados por número de muestra con la curva; un hueco corta la serie.
+            d["temps2"] = self._prefix(t2map.get(k) for k in keys)
+            d["times"] = self._prefix(xmap.get(k) for k in keys)
+            d["photo"] = [pmap[k] for k in sorted(pmap)]
+            d["segs"] = segs[name]
+            data[name] = d
+        return data, order, dt_val, win_lo, win_hi
 
 
 __author__ = "Edisson A. Naula"

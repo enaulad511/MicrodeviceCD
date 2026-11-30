@@ -69,7 +69,7 @@ los valores nuevos son los exactos.
 | --- | --- | --- | --- |
 | Corrida PCR ([PcrFrame.py](../ui/PcrFrame.py) `save_data_temps_file`, automático al terminar y botón Save Data) | `files/PCR/<slug>_pcr_data_<ts>.xlsx` | `metadata`, `settings`, `temperature`, `photodetector`, `photodetector_raw` | 3 CSV `_temperature_data_`, `_photodetector_data_`, `_photodetector_raw_` |
 | EmStat CV/SQWV/EIS/CA ([EventEmstatFrame.py](../ui/EventEmstatFrame.py) `save_data`) | `<method>_data_<ts><sufijo>.xlsx` | `data`, `runs`, `raw` | 1 CSV |
-| Export análisis PCR | `pcr_analysis_<ts>.xlsx` | `bundle` (re-importable), `rates` | `<base>.csv` + `_rates.csv` |
+| Export análisis PCR (desde el 30/11/2026; `_ds<k>` si va submuestreado) | `pcr_analysis_<ts>[_ds<k>].xlsx` | `samples`, `photo`, `segments`, `meta` (re-importables), `rates` ([pcr_analisis.md](pcr_analisis.md) §7, §9). Antes: `bundle` en formato largo, que Import sigue leyendo | `<base>.csv` + `_rates.csv` |
 | Export SQWV peaks | `sqwv_peaks_<ts>.xlsx` | `peaks`, `curves` (re-importable) | `<base>.csv` + `_curves.csv` |
 | Export Peaks (CV) | `analysis_<ts>.xlsx` | `results`, `curves` (re-importable) | `<base>.csv` + `_curves.csv` |
 | Export EIS | `eis_analysis_<ts>.xlsx` | `spectra` (siempre, re-importable), `nyquist` (si hay mediciones) | `_spectra.csv` + `<base>.csv` |

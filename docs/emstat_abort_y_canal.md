@@ -169,7 +169,8 @@ una escritura TCP o vence el idle-timeout (4 min). En esa ventana el backstop es
 
 ## 8. Pendientes / a verificar
 
-- [ ] Validar en hardware que `ABORT` apaga la celda (`emstat_aborted` con `clean=true`).
+- [x] Validar en hardware que `ABORT` apaga la celda (`emstat_aborted` con `clean=true`).
+      Validado y funcionando (confirmado por el usuario, 27/11/2026).
 - [ ] Validar el dead-man: matar el host (cerrar socket / kill del proceso) a mitad de
       experimento y confirmar que el Wemos inyecta ABORT y la celda se apaga.
 - [ ] Confirmar que un fin normal (`emstat_end`) **no** dispara ABORT espurio que
