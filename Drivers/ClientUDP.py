@@ -11,7 +11,7 @@ from templates.constants import secrets
 from templates.utils import experiment_dir
 
 __author__ = "Edisson Naula"
-__date__ = "$ 05/12/2025 at 16:26 $"
+__date__ = "$ 02/12/2026 $"
 
 
 @dataclass
@@ -58,6 +58,8 @@ class UdpClient:
         prefixCol="",
         auto_stop_after_sec: Optional[float] = None,
         on_timeout: Optional[Callable[[], None]] = None,
+        # TEMP: comparación old↔new, remover tras diagnóstico
+        disc_protocol: str = "new",
     ):
         """
         :param port: UDP port to bind.
@@ -68,6 +70,8 @@ class UdpClient:
         :param recv_timeout_sec: Optional socket timeout (seconds). None => blocking.
         :param on_message: Optional callback called for each message: (text, addr).
         :param parse_float: If True, tries to parse payload as float and prints it.
+        :param disc_protocol: "new" (default) = payload "UDP:t_amb:t_obj:t_tc";
+            "old" = float pelón con la termocupla del montaje viejo (TEMP).
         """
         self.port = port
         self.buffer_size = buffer_size
@@ -100,6 +104,10 @@ class UdpClient:
         self._msg_received = False
 
         self.debug = debug
+        # TEMP: comparación old↔new, remover tras diagnóstico
+        # Protocolo del disco: lo fija quien construye el cliente (este driver es
+        # compartido y no lee settings).
+        self.disc_protocol = disc_protocol
 
     def _create_socket(self):
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -225,17 +233,27 @@ class UdpClient:
                 data, addr = sock.recvfrom(self.buffer_size)
                 text = data.decode(errors="replace")
 
-                if "UDP" not in text:
-                    continue
+                # TEMP: comparación old↔new, remover tras diagnóstico
+                if self.disc_protocol == "old":
+                    # Disco viejo: el datagrama es la termocupla como float pelón (sin
+                    # prefijo "UDP:" ni "\n"). Parseo tolerante: basura/NaN → None.
+                    t_tc = _parse_temp(text.strip())
+                    if t_tc is not None and t_tc != t_tc:
+                        t_tc = None  # float("nan") sí parsea: se descarta aquí (NaN != NaN)
+                    t_amb = None
+                    t_obj = None
+                else:
+                    if "UDP" not in text:
+                        continue
 
-                payload = text.split("UDP:", 1)[-1]
-                temps = payload.split(":")
-                # Los tres campos del disco: IR ambiente, IR objeto y termocupla.
-                # Cualquiera puede venir como "None"/"NS": se reenvían todos y el
-                # consumidor (según su selector) elige cuál usar.
-                t_amb = _parse_temp(temps[0]) if len(temps) > 0 else None
-                t_obj = _parse_temp(temps[1]) if len(temps) > 1 else None
-                t_tc = _parse_temp(temps[2]) if len(temps) > 2 else None
+                    payload = text.split("UDP:", 1)[-1]
+                    temps = payload.split(":")
+                    # Los tres campos del disco: IR ambiente, IR objeto y termocupla.
+                    # Cualquiera puede venir como "None"/"NS": se reenvían todos y el
+                    # consumidor (según su selector) elige cuál usar.
+                    t_amb = _parse_temp(temps[0]) if len(temps) > 0 else None
+                    t_obj = _parse_temp(temps[1]) if len(temps) > 1 else None
+                    t_tc = _parse_temp(temps[2]) if len(temps) > 2 else None
 
                 now = time.time()
                 self.status_disc = True

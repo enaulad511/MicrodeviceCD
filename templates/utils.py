@@ -6,7 +6,7 @@ import subprocess
 from typing import Literal, cast
 
 __author__ = "Edisson A. Naula"
-__date__ = "$ 08/10/2025  at 11:20 a.m. $"
+__date__ = "$ 02/12/2026 $"
 
 
 # Esquema por defecto de settings.json. Solo se usa para RELLENAR claves ausentes
@@ -122,6 +122,8 @@ DEFAULT_SETTINGS = {
     },
     "windows_pcr": 1500.0,
     "temp_source": "thermocouple",
+    # TEMP: comparación old↔new, remover tras diagnóstico
+    "disc_protocol": "new",
     # Control adaptativo de PCR (enabled 1 para activarlo; 0 = control clásico intacto).
     # Feed-forward de la potencia de régimen en los holds + corte de rampa por el calor
     # en vuelo aprendido del disco. Se lee una vez por corrida (PcrFrame._adaptive_cfg).
@@ -219,6 +221,32 @@ def write_temp_source(key: str, file_path: str = "resources/settings.json") -> b
     if key not in (k for k, _l, _i in TEMP_SOURCES):
         key = DEFAULT_TEMP_SOURCE
     return write_settings_to_file({"temp_source": key}, file_path)
+
+
+# TEMP: comparación old↔new, remover tras diagnóstico
+# Protocolo del disco que emite por UDP 5005: "new" = payload "UDP:t_amb:t_obj:t_tc"
+# (MLX + termocupla); "old" = float pelón con la termocupla del montaje viejo. Se
+# persiste la clave canónica en settings.json ("disc_protocol"); PcrFrame la lee y
+# se la pasa a UdpClient al construirlo (el driver no lee settings).
+DISC_PROTOCOLS = [("new", "New disc (MLX + TC)"), ("old", "Old disc (TC only)")]
+DEFAULT_DISC_PROTOCOL = "new"
+
+
+# TEMP: comparación old↔new, remover tras diagnóstico
+def read_disc_protocol(file_path: str = "resources/settings.json") -> str:
+    """Clave de protocolo de disco persistida (por defecto "new")."""
+    key = read_settings_from_file(file_path).get("disc_protocol", DEFAULT_DISC_PROTOCOL)
+    if key not in (k for k, _l in DISC_PROTOCOLS):
+        return DEFAULT_DISC_PROTOCOL
+    return key
+
+
+# TEMP: comparación old↔new, remover tras diagnóstico
+def write_disc_protocol(key: str, file_path: str = "resources/settings.json") -> bool:
+    """Persiste el protocolo elegido (merge, no pisa otras claves)."""
+    if key not in (k for k, _l in DISC_PROTOCOLS):
+        key = DEFAULT_DISC_PROTOCOL
+    return write_settings_to_file({"disc_protocol": key}, file_path)
 
 
 def experiment_dir(method: str) -> str:

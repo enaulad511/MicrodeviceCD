@@ -34,6 +34,9 @@ from templates.utils import (
     temp_source_label_by_index,
     write_temp_source,
 )
+
+# TEMP: comparación old↔new, remover tras diagnóstico
+from templates.utils import DISC_PROTOCOLS, read_disc_protocol, write_disc_protocol
 from templates.xlsx_io import flatten_settings, kv_rows, write_workbook
 from ui.KeyboardFrame import NumericKeyboard
 
@@ -42,7 +45,7 @@ from ui.KeyboardFrame import NumericKeyboard
 # de módulo rompería el modo dev en Windows).
 
 __author__ = "Edisson A. Naula"
-__date__ = "$ 21/10/2025 at 11:30 a.m. $"
+__date__ = "$ 02/12/2026 $"
 
 
 # Variables globales
@@ -632,6 +635,10 @@ class PCRFrame(ttk.Frame):
         self.temp_source_idx = temp_source_index(self.temp_source)
         self.temp_source_bad = False
         self.cbo_temp_source: "ttk.Combobox | None" = None
+        # TEMP: comparación old↔new, remover tras diagnóstico
+        # Protocolo del disco ("new"/"old"); en "old" solo llega la termocupla.
+        self.disc_protocol = read_disc_protocol()
+        self.cbo_disc_source: "ttk.Combobox | None" = None
         # Canal secundario (complemento del par): se captura, suaviza y plotea
         # junto al primario. Seed 20° (aparece solo si nunca llegó lectura);
         # ante sensor caído sostiene el último valor (igual que el primario).
@@ -773,6 +780,9 @@ class PCRFrame(ttk.Frame):
         self.frame_buttons.columnconfigure(0, weight=1)
         create_buttons(self.frame_buttons, callbacks, self.svar_status)
         self._build_source_selector(self.frame_buttons)
+        # TEMP: comparación old↔new, remover tras diagnóstico
+        self._build_disc_source_selector(self.frame_buttons)
+        self._apply_disc_protocol_ui()
         # Frame para mostrar el gráfico
         self.profile_frame = ttk.LabelFrame(self.content_frame, text="Profile Preview")
         self.profile_frame.grid(row=3, column=0, padx=(2, 20), pady=10, sticky="nswe")
@@ -854,6 +864,80 @@ class PCRFrame(ttk.Frame):
         self.temp_source_idx = temp_source_index(self.temp_source)
         self.temp_source_bad = False
         write_temp_source(self.temp_source)
+
+    # TEMP: comparación old↔new, remover tras diagnóstico
+    # Bloque completo (selector "Disc source" + forzado de la fuente de temperatura):
+    # borrar _build_disc_source_selector, _disc_protocol_from_combo,
+    # _apply_disc_protocol_ui y _on_disc_source_changed junto con sus llamadas.
+    def _build_disc_source_selector(self, master):
+        """Combobox 'Disc source:' (New disc / Old disc) en una fila propia de la barra.
+
+        Va debajo de 'Temp source:' (fila 3 del frame de botones) y, como aquél, se
+        deshabilita mientras el experimento corre. El valor se persiste en
+        settings.json (disc_protocol) y lo lee experiment_pcr al crear el UdpClient.
+        """
+        frame = ttk.Frame(master)
+        frame.grid(row=3, column=0, sticky="nswe", pady=(0, 5))
+        ttk.Label(frame, text="Disc source:", style="Custom.TLabel").grid(
+            row=0, column=0, padx=(10, 5), pady=2, sticky="w"
+        )
+        self.cbo_disc_source = ttk.Combobox(
+            frame,
+            values=[label for _key, label in DISC_PROTOCOLS],
+            state="readonly",
+            font=font_entry,
+            width=20,
+        )
+        self.cbo_disc_source.set(self._disc_protocol_label(self.disc_protocol))
+        self.cbo_disc_source.grid(row=0, column=1, padx=5, pady=2, sticky="w")
+        self.cbo_disc_source.bind("<<ComboboxSelected>>", self._on_disc_source_changed)
+
+    @staticmethod
+    def _disc_protocol_label(key: str) -> str:
+        for k, label in DISC_PROTOCOLS:
+            if k == key:
+                return label
+        return DISC_PROTOCOLS[0][1]
+
+    def _disc_protocol_from_combo(self) -> str:
+        """Clave del protocolo seleccionado en el combo (si no hay combo, el actual)."""
+        if self.cbo_disc_source is None:
+            return self.disc_protocol
+        text = self.cbo_disc_source.get()
+        for key, label in DISC_PROTOCOLS:
+            if label == text:
+                return key
+        return self.disc_protocol
+
+    def _apply_disc_protocol_ui(self):
+        """Refleja self.disc_protocol en el combo 'Temp source:'.
+
+        'old': el disco viejo solo emite la termocupla, así que la fuente se fuerza
+        a Thermocouple y se deshabilita. Solo en MEMORIA: NO se llama a
+        write_temp_source, para no pisar la preferencia persistida del disco nuevo.
+        'new': se rehabilita y se restaura la fuente persistida.
+        """
+        if self.cbo_temp_source is None:
+            return
+        if self.disc_protocol == "old":
+            self.temp_source = "thermocouple"
+            self.cbo_temp_source.set(temp_source_label(self.temp_source))
+            self.cbo_temp_source.configure(state=ttk.DISABLED)
+        else:
+            key = read_temp_source()
+            if key not in PCR_TEMP_SOURCE_KEYS:
+                key = "thermocouple"
+            self.temp_source = key
+            self.cbo_temp_source.set(temp_source_label(key))
+            self.cbo_temp_source.configure(state="readonly")
+        self.temp_source_idx = temp_source_index(self.temp_source)
+        self.temp_source_bad = False
+
+    def _on_disc_source_changed(self, event=None):
+        key = self._disc_protocol_from_combo()
+        write_disc_protocol(key)
+        self.disc_protocol = key
+        self._apply_disc_protocol_ui()
 
     def _on_show_secondary_changed(self):
         """Muestra/oculta la curva secundaria del eje de temperatura.
@@ -2081,6 +2165,11 @@ class PCRFrame(ttk.Frame):
             self.temp_source_idx = temp_source_index(self.temp_source)
             self.temp_source_bad = False
             self.cbo_temp_source.configure(state=ttk.DISABLED)
+        # TEMP: comparación old↔new, remover tras diagnóstico
+        # El protocolo del disco también queda fijo durante la corrida.
+        if self.cbo_disc_source is not None:
+            self.disc_protocol = self._disc_protocol_from_combo()
+            self.cbo_disc_source.configure(state=ttk.DISABLED)
         # Auto-snapshot de las settings que se van a correr: «Última corrida»
         # siempre refleja lo último ejecutado, aunque no se guardara con nombre.
         pcrp.snapshot_last_run(self._entries_to_dict())
@@ -3178,6 +3267,8 @@ class PCRFrame(ttk.Frame):
             ("cols", "|".join(self.temp_cols)),
         ]
         self.temp = 20.0
+        # TEMP: comparación old↔new, remover tras diagnóstico
+        disc_protocol = read_disc_protocol()
         self.client_temperature = UdpClient(
             port=5005,
             buffer_size=512,
@@ -3188,6 +3279,7 @@ class PCRFrame(ttk.Frame):
             parse_float=True,  # Arduino sends a numeric string,
             stop_event=self.stop_udp_listenner,
             save_data=False,
+            disc_protocol=disc_protocol,  # TEMP: comparación old↔new
         )
         self.client_temperature.start()
         self._enter_phase("initial")
@@ -3385,6 +3477,12 @@ class PCRFrame(ttk.Frame):
         self.frame_project.grid(row=0, column=0, sticky="nswe", padx=(5, 25), pady=(5, 0))
         if self.cbo_temp_source is not None:
             self.cbo_temp_source.configure(state="readonly")
+        # TEMP: comparación old↔new, remover tras diagnóstico
+        # Rehabilita el selector de disco y reaplica su efecto: en "old" la fuente de
+        # temperatura vuelve a quedar forzada (y deshabilitada) tras el readonly de arriba.
+        if self.cbo_disc_source is not None:
+            self.cbo_disc_source.configure(state="readonly")
+            self._apply_disc_protocol_ui()
         self._refresh_project_list()
         # Fin de corrida (natural o Stop): las otras tabs vuelven a estar
         # disponibles. Idempotente.
