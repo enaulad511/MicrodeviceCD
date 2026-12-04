@@ -55,6 +55,9 @@ from templates.utils import (
     temp_source_labels,
     write_temp_source,
 )
+
+# TEMP: comparación old↔new, remover tras diagnóstico
+from templates.utils import read_disc_protocol
 from templates.xlsx_io import XLSX_FILETYPES, write_workbook, xlsx_path
 from ui.KeyboardFrame import NumericKeyboard
 
@@ -622,6 +625,8 @@ class QuickControlFrame(ttk.Frame):
                 recv_timeout_sec=0.1,
                 on_message=lambda t, a, t_d: self._on_udp_message(t, a, t_d),
                 parse_float=True,
+                # TEMP: comparación old↔new — sin esto el disco viejo (float pelón) se descarta
+                disc_protocol=read_disc_protocol(),
             )
             self.udp_client.start()
             # Reinicia el promedio móvil de los 3 canales al último valor conocido

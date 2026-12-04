@@ -6,8 +6,10 @@
 #define MAXCS 8
 #define MAXCLK 7
 
-const char* ssid = "MasoudiPhone";  // Your Hotspot Name
-const char* password = "27Ggaabb";  // Your Hotspot Password
+//const char* ssid = "MasoudiPhone";  // Your Hotspot Name
+//const char* password = "27Ggaabb";  // Your Hotspot Password
+const char* ssid = "EdiPcTec";  // Your Hotspot Name
+const char* password = "editec2025";  // Your Hotspot Password
 
 WiFiServer server(80);
 WiFiUDP udp;

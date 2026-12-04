@@ -23,6 +23,9 @@ from templates.utils import (
     temp_source_labels,
     write_temp_source,
 )
+
+# TEMP: comparación old↔new, remover tras diagnóstico
+from templates.utils import read_disc_protocol
 from templates.xlsx_io import XLSX_FILETYPES, write_workbook, xlsx_path
 from ui.KeyboardFrame import NumericKeyboard
 
@@ -183,6 +186,8 @@ class TemperatureFrame(ttk.Frame):
             recv_timeout_sec=0.1,  # lets loop check stop flag periodically
             on_message=lambda t, a, t_d: self._on_udp_message(t, a, t_d),
             parse_float=True,  # Arduino sends a numeric string
+            # TEMP: comparación old↔new — sin esto el disco viejo (float pelón) se descarta
+            disc_protocol=read_disc_protocol(),
         )
         try:
             intervalo = int(self.interval_entry.get())

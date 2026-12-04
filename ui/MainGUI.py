@@ -9,6 +9,9 @@ from templates.constants import font_buttons_small, font_footer, font_options, f
 from ui.ConfigFrame import ConfigFrame
 from ui.TemperatureFrame import TemperatureFrame
 
+# TEMP: comparación old↔new, remover tras diagnóstico
+from templates.utils import read_disc_protocol
+
 import platform
 import time
 
@@ -404,6 +407,8 @@ class MainGUI(ttk.Window):
             parse_float=True,  # Arduino sends a numeric string
             auto_stop_after_sec=5.0,  # solo para test de conexión: se cierra si no llega broadcast
             on_timeout=self.on_test_timeout,
+            # TEMP: comparación old↔new — sin esto el disco viejo (float pelón) se descarta
+            disc_protocol=read_disc_protocol(),
         )
         self.client_tester.start()
 
