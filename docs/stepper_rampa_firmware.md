@@ -126,4 +126,12 @@ telemetría ahora sí actualiza `_last_status`) y `run_rpm` ya no hace
   es inmediato. Funciona, pero **sin rampas** — flashear V5 para el
   comportamiento completo.
 
+## Hardware
+
+- Motor **NEMA 17** con driver **TMC2209** por STEP/DIR (STEP GP17, DIR GP16 del Pico;
+  ENABLE en el GPIO 12 de la Pi). Confirmado el 04/12/2026.
+- `STEPS_PER_REV = 6400` en el firmware equivale a 200 × 32 micropasos si el motor es
+  de 1.8° por paso (lo típico en NEMA 17; el ángulo no está verificado).
+- Cero del disco: módulo láser emisor + receptor en GP22 (la "marca IFR" del firmware).
+
 __author__ = "Edisson A. Naula"

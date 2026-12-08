@@ -344,28 +344,45 @@ hasta que se trate el LED (§9).
 
 ## 9. Lo que este circuito no arregla (y la variante de baja corriente)
 
-- **Ruido y deriva con luz** (0.84 % y −2 % en 2 s). Hoy el LED de 470 nm se enciende con
-  GPIO 24 → MOSFET como interruptor, y su corriente la fija lo que haya en serie (una
-  resistencia) contra el riel que lo alimenta ("la fuente": 5 V del Pi, el riel del motor,
-  una fuente aparte... no está documentado). Con resistencia en serie I = (Vriel − Vf)/R: la
-  Vf de un LED azul baja ≈ 3–4 mV/°C al calentarse (la corriente sube mientras el brillo por
-  mA baja) y cualquier rizado del riel (motor, relé) entra directo en el brillo. Un **driver
-  de corriente constante** fija I sin importar riel ni temperatura: por ejemplo un MCP6001
-  de los disponibles + MOSFET canal N + resistencia de sensado Rs a GND; el op-amp compara
-  la caída en Rs con una referencia que sale del propio GPIO 24 por un divisor (3.3 V →
-  Vset), I_LED = Vset / Rs (0.33 V y 16.5 Ω → 20 mA); GPIO en 0 → 0 mA, así que el encendido
-  sigue siendo el mismo pin. Es independiente del TIA: primero validar el TIA (§8) y, solo
-  si el ruido relativo con luz sigue en ≈ 0.8 %, hacer esto. Antes, anotar qué riel alimenta
-  hoy el LED y cuánta corriente lleva.
+- **Ruido y deriva con luz** (0.84 % y −2 % en 2 s). La excitación de fluorescencia son
+  **4 LED LUXEON Rubix cian (490–510 nm)** con un **driver de corriente constante**: un
+  **LuxDrive BuckPuck de 1000 mA** (regulable externamente), que el **GPIO 24 conmuta por su
+  entrada CTRL a través de un transistor PNP de uso general** (confirmado el 04/12/2026; el
+  calentamiento usa otro BuckPuck igual). Una versión anterior de este punto suponía
+  GPIO 24 → MOSFET + resistencia en serie y proponía armar un driver de corriente constante
+  (MCP6001 + MOSFET + Rs): esa premisa era falsa y la propuesta se retira. Con la corriente
+  fijada, ni la caída de Vf al calentarse ni el rizado del riel que alimenta al BuckPuck
+  mueven la corriente, así que la deriva de −2 % en 2 s no es la corriente: es el LED, que a
+  corriente fija emite menos cuando sube la temperatura de su unión (§1). Lo que queda por
+  revisar como fuente del 0.84 %:
+  - (a) **El voltaje que deja el PNP en CTRL.** Según la hoja de datos del BuckPuck 3021
+    (Rev 2.1 y 3.0, [PDF](https://static.datasheets.com/doc/18288010-led-dynamics-3021-d-n-1000-lf-ds.pdf)),
+    CTRL es **invertido y analógico**: corriente plena con CTRL ≤ 1.65 V, apagado con
+    CTRL ≥ 4.2 V (para apagar con lógica pide ≥ 4.75 V), y entre ambos la corriente baja en
+    línea recta (a 3.3 V sería ≈ 35 % de la nominal). La entrada es de 1–1.5 kΩ y REF da
+    5 V / 20 mA máx. Por eso el GPIO de 3.3 V no puede ir directo y se usa el transistor. Si
+    en encendido CTRL no queda bajo 1.65 V, o en apagado no pasa de 4.2 V, el LED trabaja en
+    la zona lineal: no da los 1000 mA y el ruido del riel del emisor entra en el brillo. El
+    oscuro medido (3.7 nA, §1) indica que el apagado funciona; falta medir CTRL en los dos
+    estados (§10).
+  - (b) **El rizado de conmutación del BuckPuck.** La hoja de datos no da frecuencia ni
+    amplitud, solo dice que la salida tiene "una pequeña componente de alta frecuencia". El
+    ADS a 64 SPS la promedia, pero no del todo si se mezcla con su muestreo.
+  - (c) **La temperatura del LED** (disipador, tiempo encendido).
+
+  Primero validar el TIA (§8), que es independiente de esto.
 - **Dispersión ciclo a ciclo** (3 %): posición del disco / óptica.
 - **Fondo**: los 0.9 µA con LED son ≈ 3 µW de luz sobre el chip (0.3 A/W) que **pasan el
   filtro de emisión** que ya hay delante del fotodiodo, y el nivel es el mismo en corridas
   con y sin amplificación visible: es fondo, no señal. El MTD5052W responde de 410 a 580 nm,
-  así que sin filtro vería el LED de 470 nm de frente; con filtro, lo que llega depende de
-  su OD a 470 nm y del ángulo de incidencia (un filtro de interferencia corre su banda hacia
-  el azul y pierde bloqueo fuera del eje). Candidatos, por orden: fuga del filtro a 470 nm;
-  cola larga del espectro del LED (un LED de 470 nm emite algo a 500–550 nm, dentro de la
-  banda de emisión: un filtro de **excitación** sobre el LED la corta); autofluorescencia
+  así que sin filtro vería los LED cian de frente; con filtro, lo que llega depende de su OD
+  a 490–510 nm y del ángulo de incidencia (un filtro de interferencia corre su banda hacia
+  el azul y pierde bloqueo fuera del eje, es decir, hacia el LED). Con excitación cian el
+  espectro del LED queda pegado al borde de la banda de emisión (una versión anterior de
+  este doc decía LED de 470 nm, que estaba mucho más lejos), así que la fuga es el primer
+  sospechoso. Candidatos, por orden: fuga del filtro en el borde 500–520 nm; cola larga del
+  espectro del LED dentro de la banda de emisión (un filtro de **excitación** pasa-bajos
+  sobre los LED la corta); autofluorescencia
   del plástico del disco y del propio filtro; la muestra. Se separan en banco con el Quick
   Control y el LED ON: (1) sin disco, (2) disco vacío, (3) buffer sin colorante, (4) con
   colorante; cada escalón dice cuánto aporta. La amplificación se verá como un cambio
@@ -387,9 +404,11 @@ hasta que se trate el LED (§9).
 - [ ] Construir y pasar el plan de §8; registrar R1 + Rt y `ads_fsr` finales aquí.
       13/11: montado en A2-A3 y con la polaridad correcta (la señal sube con la luz); falta
       el ajuste de Rt y los pasos 2 y 4–7.
-- [ ] Qué riel alimenta el LED y con qué corriente; driver de corriente constante solo si el
-      ruido con luz no baja tras el TIA (§9).
-- [ ] Filtro de emisión delante del fotodiodo: modelo, banda y OD a 470 nm; y la prueba de
+- [x] Driver del LED de fluorescencia: BuckPuck de 1000 mA, GPIO 24 → CTRL (04/12/2026, §9).
+- [ ] Circuito del PNP (riel del emisor, resistencia de base, a dónde va el colector) y
+      corriente real de los LED con el GPIO 24 en alto (3.3 V) y en bajo (0 V) (hoja de datos
+      del BuckPuck + medición en banco), §9 (a).
+- [ ] Filtro de emisión delante del fotodiodo: modelo, banda y OD a 490–510 nm; y la prueba de
       fondo por partes (§9).
 
 ---

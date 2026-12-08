@@ -7,14 +7,21 @@ temperatura por UDP y **medición de fluorescencia automática al final de cada 
 
 - **Placa:** SAMD21 con módulo WiFi NINA (el sketch usa `WiFiNINA`, p. ej. MKR WiFi 1010).
   ADC de 12 bits.
-- **Fuente:** este `.ino` es la única copia en el repo (no hay original externo que
-  reflejar, a diferencia de [../WemosD1Mini/](../WemosD1Mini/) o [../DiscPCB/](../DiscPCB/)).
+- **Fuente:** este `.ino` es la única copia en el repo y, desde el 07/12/2026, **lo que se
+  flashea** al equipo (ver nota abajo). No es espejo de otro proyecto, a diferencia de
+  [../WemosD1Mini/](../WemosD1Mini/) o [../DiscPCB/](../DiscPCB/).
 - **Autor:** Edisson Naula.
 
 > ⚠️ Firmware **legacy**: no participa en la cadena del equipo actual
 > (Raspberry ↔ Wemos ↔ Pico ↔ EmStat). Escucha UDP en el puerto 5005 pero espera un
 > **número plano** (`atof`) como payload, no el formato `UDP:<a>:<b>:<temp>` del disco
 > actual — no son compatibles sin adaptar el emisor. La salida de datos es solo Serial USB.
+
+> 📌 **07/12/2026** — hasta el 04/12 el equipo corría `ArduinoMainV1` (OneDrive,
+> `Documents\Arduino\ArduinoMainV1`). Desde el 07/12 se flashea este archivo. El **bloque de
+> control y la máquina de estados son idénticos** en los dos (comparados con `diff`). Este
+> archivo cambia otras cosas: el serial de 5 columnas (§7), la fluorescencia V2 (§6) y los
+> valores de §5, que se editan en cada experimento.
 
 > 📌 **26/08/2026** — la medición de fluorescencia se migró del integrador ON–OFF
 > (chopping ~1.5 kHz, versión anterior de este archivo) al **método de
@@ -88,15 +95,23 @@ Relay mecánico protegido y PID por ventana de tiempo:
 
 ## 5. Programa PCR y enfriado
 
-| Parámetro | Valor | Ref |
-|---|---|---|
-| Calentamiento/hold inicial | 95 °C, 180 s | [OldDevice.ino:75](OldDevice.ino#L75), `:80` |
-| Ciclo: denaturación / annealing | 95 °C / 63 °C, holds de 1 s | `:76-82` |
-| Ciclos | 40 (`MaxCycles`) | [OldDevice.ino:86](OldDevice.ino#L86) |
-| Pausa fin de ciclo (mide fluorescencia) | 100 ms | `:84` |
-| Hold final | 63 °C, 120 s, luego `while(true)` | `:83` |
-| Enfriado | ráfagas de motor 1200 RPM × 40 rev (máx. 1) | `:89-92`, [OldDevice.ino:446](OldDevice.ino#L446) |
-| Pre-spin | 800 RPM × 100 rev antes de calentar | `:95-96` |
+Los valores van en dos columnas. "PCR" es el programa de `ArduinoMainV1`. "Archivo actual"
+es lo que quedó tras la comparación de la denat inicial del 07/12.
+
+| Parámetro | PCR | Archivo actual | Ref |
+|---|---|---|---|
+| Denat inicial (`TempInitial`, `InitialHoldTime`) | 95 °C, 180 s | 72 °C (también se corrió a 63), 180 s | [OldDevice.ino:77](OldDevice.ino#L77), [:82](OldDevice.ino#L82) |
+| Alto / bajo de ciclo (`TempCycleHigh` / `TempCycleLow`), holds | 95 / 63 °C, 1 s | 72 / 63 °C, 1 s | [:78-84](OldDevice.ino#L78-L84) |
+| Ciclos (`MaxCycles`) | 40 | 6 | [:88](OldDevice.ino#L88) |
+| Pausa fin de ciclo (mide fluorescencia) | 100 ms | 100 ms | `:86` |
+| Hold final (`FinalHoldTime`), luego `while(true)` | 63 °C, 120 s | 63 °C, 1 s | [:80](OldDevice.ino#L80), [:85](OldDevice.ino#L85) |
+| Enfriado: ráfagas de motor (máx. 1) | 1200 RPM × 40 rev | 4800 RPM × 40 rev | [:91-92](OldDevice.ino#L91-L92) |
+| Pre-spin antes de calentar | 800 RPM × 100 rev | sin pre-spin (`PreSpinRevs = 0`) | [:97-98](OldDevice.ino#L97-L98) |
+
+El reloj de la denat inicial **arranca cuando la temperatura filtrada (EMA) llega al
+setpoint** ([:421](OldDevice.ino#L421)) y termina solo por tiempo
+([:429](OldDevice.ino#L429)). Durante el hold no se revisa si la temperatura sigue en
+banda.
 
 ## 6. Fluorescencia — método FluorReaderV2
 
@@ -140,19 +155,24 @@ integrador ON–OFF que se conserva en [../FluorReader/](../FluorReader/).
 ([OldDevice.ino:227](OldDevice.ino#L227)):
 
 ```
-Time(s),Temperature(C),Current signal (nA)
-12.35,94.80,0.000
+Time(s),Temperature(C),Current signal (nA)      ← header viejo, ya no coincide
+12.35, 94.80, 0.000000, 0.000000, 0
 ...
-98.20,63.10,4.512    ← tras el ciclo 1
-98.25,63.05,4.512
+98.20, 63.10, 4.512000, 296.377000, 1          ← tras el ciclo 1
 ```
 
-- Línea cada ~50 ms durante el run ([OldDevice.ino:566-568](OldDevice.ino#L566-L568)) y
-  también dentro de las ráfagas de enfriado ([OldDevice.ino:487-489](OldDevice.ino#L487-L489)).
-- La tercera columna **repite el último valor corregido** hasta la siguiente medición;
-  `0.000` antes de la primera. No hay línea suelta `dI=` — todo va en la columna.
-- Los mensajes del gate (`Press 'f'...`, `Baseline stored = ... nA`) salen antes de
-  `RUNNING` y no son CSV; al post-procesar, filtrar líneas que no tengan dos comas.
+Las columnas son estas: tiempo (s), temperatura (la EMA que entra al PID), fluorescencia
+corregida (`lastFluor_nA`), lectura cruda sin baseline (`lastRaw`, nA) y `cycleCount`.
+
+- Sale una línea cada ~140 ms durante el run ([OldDevice.ino:575-578](OldDevice.ino#L575-L578)),
+  separada por `", "`. Dentro de las ráfagas de enfriado sale con `","` sin espacio
+  ([OldDevice.ino:494-497](OldDevice.ino#L494-L497)).
+- Las columnas de fluorescencia **repiten el último valor** hasta la siguiente medición. Antes
+  de la primera valen `0`. No hay línea suelta `dI=` (`ArduinoMainV1` sí la imprimía, con un
+  serial de solo `t,T`).
+- Los mensajes del gate (`Press 'f'...`, `Baseline stored = ... nA`) salen antes del run y no
+  son CSV. Al post-procesar, quedarse solo con las líneas que parsean a 5 números: el
+  serial a veces mezcla dos líneas en una.
 
 El LCD 16x4 muestra temperatura (con flag `F` mientras se mide fluorescencia),
 Heating/Cooling, setpoint y etapa + ciclo.
@@ -184,4 +204,4 @@ Librerías externas: `LiquidCrystal_I2C`, `WiFiNINA`, `PID` (Brett Beauregard, `
 ---
 
 __author__ = "Edisson A. Naula"
-__date__ = "$ 26/08/2026 $"
+__date__ = "$ 07/12/2026 $"

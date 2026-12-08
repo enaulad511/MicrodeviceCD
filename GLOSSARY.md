@@ -68,6 +68,40 @@ El intervalo [E_min, E_max] del barrido dentro del cual se muestra la corrida y 
 Es el último **aplicado** (Apply); lo escrito en los campos sin aplicar no cuenta.
 _Evitar_: ventana (reservada a un intervalo de tiempo), región, rango vigente
 
+### PCR térmico
+
+**Denat inicial**:
+El paso de la receta PCR que sostiene un setpoint durante un tiempo fijo antes del primer ciclo.
+Se llama así aunque el setpoint sea bajo (63 o 72 °C) y no desnaturalice nada.
+_Evitar_: denaturización, desnaturalización (para el paso)
+
+**Meseta**:
+La parte de la denat inicial que va desde que la TC entra por primera vez a ±1 °C del setpoint
+hasta que el paso termina.
+_Evitar_: plateau
+
+**Arranque**:
+El transitorio de la denat inicial: desde que empieza a calentar hasta poco después de entrar a
+la banda. Ahí están la subida y el sobrepico.
+
+**Régimen**:
+El final de la meseta, ya sin el transitorio del arranque. Es lo que el control sostiene.
+_Evitar_: steady state
+
+**TC**:
+El termopar del disco (CD PCB), sobre la membrana. Es la temperatura que regula el control.
+_Evitar_: termocupla (sin decir cuál)
+
+**K**:
+El termopar de la pistola láser, leído de su display. En las comparaciones entre dispositivos va
+bajo la membrana, del lado del LED.
+_Evitar_: termocupla (sin decir cuál), pistola
+
+**Gradiente de membrana**:
+K − TC, la diferencia de temperatura a través de la membrana. Sigue al flujo de calor; no es una
+constante del aparato.
+_Evitar_: offset, sesgo
+
 ### Análisis de corridas
 
 **Submuestreo** (en la UI: *Downsample*):

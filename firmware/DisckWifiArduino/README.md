@@ -13,41 +13,51 @@ Además contesta el último valor por HTTP en el puerto 80.
 > ⚠️ Firmware **legacy**: no participa en la cadena del equipo actual
 > (Raspberry ↔ Wemos ↔ Pico ↔ EmStat). El payload es un **número plano** como texto
 > (`udp.print(temperature)`), no el formato `UDP:<a>:<b>:<temp>` del disco actual; la app
-> Python solo lo entiende vía `ClientUDP.latest_float()`.
+> Python lo entiende con `disc_protocol=old` en `ClientUDP` o vía `ClientUDP.latest_float()`.
 
 > 📌 **02/09/2026** — pasó de unicast a una IP fija (`receiverIP = "10.55.63.151"`) a
 > **broadcast dirigido** de la subred. Ya no hay que editar el sketch cuando cambia la IP del
 > receptor o el hotspot.
+
+> 📌 **04/12/2026** — pines del MAX31855 movidos (DO 6 → 9, CS 12 → 8) y red cambiada de
+> `MasoudiPhone` a `EdiPcTec` (commit `24a1626`).
 
 ## 1. Pines
 
 | Función | Pin | Constante |
 |---|---|---|
 | Relay (se deja en LOW; el `loop()` no lo usa) | D5 | `RelayPin` |
-| MAX31855 DO | D6 | `MAXDO` |
-| MAX31855 CS | D12 | `MAXCS` |
+| MAX31855 DO | D9 | `MAXDO` |
+| MAX31855 CS | D8 | `MAXCS` |
 | MAX31855 CLK | D7 | `MAXCLK` |
+
+Definidos en [DiskWifiArduino.ino:4-7](DiskWifiArduino/DiskWifiArduino.ino#L4-L7).
 
 ## 2. Red
 
-`ssid`/`password` del hotspot en [DiskWifiArduino.ino:9](DiskWifiArduino/DiskWifiArduino.ino#L9).
-El `setup()` bloquea hasta conectar y luego imprime por Serial la IP propia y la dirección de
-broadcast que va a usar.
+- **Hotspot:** `EdiPcTec`, el hotspot de la PC Windows. `ssid`/`password` en
+  [DiskWifiArduino.ino:11-12](DiskWifiArduino/DiskWifiArduino.ino#L11-L12); la red anterior
+  (`MasoudiPhone`) queda comentada en las líneas 9-10.
+- **Receptores en la misma red:** la Raspberry (o la PC) tiene que estar unida a `EdiPcTec`
+  para recibir el broadcast; **no** al AP `CD_DEVICE` del disco nuevo. El 04/12/2026 el disco
+  tomó `192.168.137.51` (DHCP del hotspot de Windows, puede cambiar).
+- El `setup()` bloquea hasta conectar y luego imprime por Serial la IP propia y la dirección de
+  broadcast que va a usar.
 
 ## 3. Broadcast UDP (puerto 5005)
 
 - **Dirección:** `computeBroadcastIP()`
-  ([DiskWifiArduino.ino:21](DiskWifiArduino/DiskWifiArduino.ino#L21)) calcula el broadcast
+  ([DiskWifiArduino.ino:23](DiskWifiArduino/DiskWifiArduino.ino#L23)) calcula el broadcast
   dirigido de la subred, `(ip & mask) | ~mask`, a partir de `WiFi.localIP()` y
   `WiFi.subnetMask()`. Si la máscara llega como `0.0.0.0` cae al broadcast limitado
   `255.255.255.255`. Se calcula **una vez** tras conectar
-  ([DiskWifiArduino.ino:52](DiskWifiArduino/DiskWifiArduino.ino#L52)); si la placa cambia de
+  ([DiskWifiArduino.ino:54](DiskWifiArduino/DiskWifiArduino.ino#L54)); si la placa cambia de
   red hay que resetearla.
 - **Por qué dirigido y no `255.255.255.255`:** el limitado no se enruta y no todos los AP lo
   tratan igual; el dirigido es la forma estándar de alcanzar a todos los hosts de la misma
   subred, que es donde están los receptores.
 - **Envío:** en cada vuelta del `loop()`
-  ([DiskWifiArduino.ino:87](DiskWifiArduino/DiskWifiArduino.ino#L87)):
+  ([DiskWifiArduino.ino:90](DiskWifiArduino/DiskWifiArduino.ino#L90)):
   `udp.beginPacket(broadcastIP, udpPort)` + `udp.print(temperature)` + `udp.endPacket()`,
   seguido de `delay(100)` → ~10 paquetes/s. El socket se abre con `udp.begin(udpPort)` en el
   `setup()` (WiFiNINA lo exige antes de `beginPacket`).
@@ -71,4 +81,4 @@ texto plano. Sirve para comprobar la lectura desde el navegador del portátil.
 ---
 
 __author__ = "Edisson A. Naula"
-__date__ = "$ 02/09/2026 $"
+__date__ = "$ 07/12/2026 $"

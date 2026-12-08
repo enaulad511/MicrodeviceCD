@@ -21,8 +21,10 @@ SmoothStepper motor(3, 7);  // DIR=3, PUL=7
 LiquidCrystal_I2C lcd(0x27, 16, 4);
 
 // === WiFi Credentials ===
-const char* ssid     = "MasoudiPhone";
-const char* password = "27Ggaabb";
+//const char* ssid = "MasoudiPhone";  // Your Hotspot Name
+//const char* password = "27Ggaabb";  // Your Hotspot Password
+const char* ssid = "EdiPcTec";  // Your Hotspot Name
+const char* password = "editec2025";  // Your Hotspot Password
 
 // === UDP Communication Setup ===
 WiFiUDP udp;
@@ -72,12 +74,12 @@ double lastInputForSlope = 0.0;
 unsigned long lastSlopeMs = 0;
 
 // === PCR Program Parameters ===
-const double TempInitial   = 95.0;  // Initial heating stage
-const double TempCycleHigh = 95.0;  // Denaturation
+const double TempInitial   = 72.0;  // Initial heating stage
+const double TempCycleHigh = 72.0;  // Denaturation
 const double TempCycleLow  = 63.0;  // Annealing
 const double TempFinalHold = 63.0;  // Final hold
 
-const unsigned long InitialHoldTime = 1000;
+const unsigned long InitialHoldTime = 180000;
 const unsigned long HoldTimeHigh    = 1000;
 const unsigned long HoldTimeLow     = 1000;
 const unsigned long FinalHoldTime   = 1000;
