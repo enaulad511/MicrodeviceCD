@@ -1,12 +1,40 @@
 # -*- coding: utf-8 -*-
 import copy
 import json
+import math
 import os
 import subprocess
 from typing import Literal, cast
 
 __author__ = "Edisson A. Naula"
-__date__ = "$ 02/12/2026 $"
+__date__ = "$ 08/12/2026 $"
+
+
+# TEMP: comparación old↔new, remover tras diagnóstico
+# Filtro de la termocupla del disco VIEJO (solo disc_protocol "old"): su firmware
+# (Adafruit readCelsius por SPI bit-bang) devuelve números basura sin bit de falla
+# (07/12: -56.25, -56.0 y -0.25 °C entre lecturas de ~72 °C llevaron la real a +9 °C
+# sobre el setpoint). min_c/max_c = rango plausible; jump_c = salto máximo (°C) entre
+# lecturas aceptadas consecutivas, POR LECTURA y no por segundo (las ráfagas UDP
+# vuelven inútil la tasa); un cambio que persiste jump_accept_n lecturas seguidas se
+# acepta (re-ancla). jump_c 0 desactiva el salto. Fuente única de los valores: la
+# importa Drivers/ClientUDP (este módulo no puede importar el driver: es circular).
+TC_FILTER_OLD_DEFAULTS = {"min_c": 5.0, "max_c": 150.0, "jump_c": 15.0, "jump_accept_n": 3}
+
+# Filtro de la termocupla del disco NUEVO (disc_protocol "new"). Mismo filtro
+# (Drivers/ClientUDP._filter_tc), configuración propia para no mover la del viejo.
+# Valores elegidos simulando sobre la TC cruda reconstruida de Newn12 (08/12/2026;
+# 28044 lecturas, exacta porque todas caen en la rejilla de 0.25 °C del MAX31855):
+# una lectura aislada de 580.00 °C (el EMA llegó a 220.8 °C), otra de 139.5 °C entre
+# 88 y 87, saltos aislados de +14 °C y, en el ciclo 30, ~3 s no físicas de 130–190 °C
+# con ruido de ±15 °C. Con estos valores se descartan 55 lecturas (34 por rango, 21 por
+# salto) y el EMA máximo en ciclado baja de 220.8 a 101 °C. max_c 120 queda sobre
+# cualquier setpoint o sobrepico (la desnaturalización llega a 95 °C como mucho). jump_c
+# 8 está por encima de lo normal: el cambio por lectura tiene p99 2 °C y p99.9 12 °C. Es
+# por lectura y no por segundo porque las ráfagas UDP vuelven inútil la tasa. Una
+# lectura fuera de rango NO alimenta la candidata de re-anclaje (así una racha de basura
+# no re-ancla). Ver docs/mlx90614_fiabilidad_lectura.md §7.
+TC_FILTER_NEW_DEFAULTS = {"min_c": 5.0, "max_c": 120.0, "jump_c": 8.0, "jump_accept_n": 3}
 
 
 # Esquema por defecto de settings.json. Solo se usa para RELLENAR claves ausentes
@@ -124,6 +152,11 @@ DEFAULT_SETTINGS = {
     "temp_source": "thermocouple",
     # TEMP: comparación old↔new, remover tras diagnóstico
     "disc_protocol": "new",
+    # Filtro de rango + salto de la termocupla del disco nuevo (ver TC_FILTER_NEW_DEFAULTS).
+    "disc_tc_filter": dict(TC_FILTER_NEW_DEFAULTS),
+    # TEMP: comparación old↔new, remover tras diagnóstico
+    # Filtro de rango + salto de la termocupla del disco viejo (ver TC_FILTER_OLD_DEFAULTS).
+    "disc_old_tc_filter": dict(TC_FILTER_OLD_DEFAULTS),
     # Control adaptativo de PCR (enabled 1 para activarlo; 0 = control clásico intacto).
     # Feed-forward de la potencia de régimen en los holds + corte de rampa por el calor
     # en vuelo aprendido del disco. Se lee una vez por corrida (PcrFrame._adaptive_cfg).
@@ -149,6 +182,14 @@ DEFAULT_SETTINGS = {
         "hold_pmax": 0.3,
         "coast_margin": 0.0,
         "hold_arm_c": 1.0,
+        # Margen de parada del enfriamiento aprendido por corrida (semilla =
+        # pidControllerRPM.cool_stop_margin_c). cool_learn 0 = margen fijo. Ver
+        # docs/pcr_control_adaptativo.md §15.
+        "cool_learn": 0.5,
+        "cool_goal_c": 0.0,
+        "cool_margin_min": 0.0,
+        "cool_margin_max": 15.0,
+        "cool_step_max": 3.0,
     },
 }
 
@@ -247,6 +288,34 @@ def write_disc_protocol(key: str, file_path: str = "resources/settings.json") ->
     if key not in (k for k, _l in DISC_PROTOCOLS):
         key = DEFAULT_DISC_PROTOCOL
     return write_settings_to_file({"disc_protocol": key}, file_path)
+
+
+def read_disc_tc_filter(
+    disc_protocol: str = DEFAULT_DISC_PROTOCOL, file_path: str = "resources/settings.json"
+) -> dict:
+    """Parámetros del filtro de la termocupla del protocolo dado, listos para UdpClient.
+
+    "new" lee ``settings.json`` -> ``disc_tc_filter`` sobre TC_FILTER_NEW_DEFAULTS;
+    "old" (TEMP: comparación old↔new) lee ``disc_old_tc_filter`` sobre
+    TC_FILTER_OLD_DEFAULTS. Cada disco tiene su propia configuración. Un protocolo
+    desconocido se trata como "new" (igual que read_disc_protocol).
+    ``read_settings_from_file`` NO completa con DEFAULT_SETTINGS (eso lo hace
+    seed_default_settings al arrancar la app), así que aquí se completa: una clave
+    ausente, o con un valor no numérico (texto, bool, NaN/inf), vuelve a su default.
+    No escribe en el archivo.
+    """
+    if disc_protocol == "old":  # TEMP: comparación old↔new
+        setting, defaults = "disc_old_tc_filter", TC_FILTER_OLD_DEFAULTS
+    else:
+        setting, defaults = "disc_tc_filter", TC_FILTER_NEW_DEFAULTS
+    cfg = dict(defaults)
+    raw = read_settings_from_file(file_path).get(setting)
+    if isinstance(raw, dict):
+        for key in cfg:
+            val = raw.get(key)
+            if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val):
+                cfg[key] = val
+    return cfg
 
 
 def experiment_dir(method: str) -> str:

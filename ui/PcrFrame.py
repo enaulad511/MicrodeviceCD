@@ -36,7 +36,12 @@ from templates.utils import (
 )
 
 # TEMP: comparación old↔new, remover tras diagnóstico
-from templates.utils import DISC_PROTOCOLS, read_disc_protocol, write_disc_protocol
+from templates.utils import (
+    DISC_PROTOCOLS,
+    read_disc_protocol,
+    read_disc_tc_filter,
+    write_disc_protocol,
+)
 from templates.xlsx_io import flatten_settings, kv_rows, write_workbook
 from ui.KeyboardFrame import NumericKeyboard
 
@@ -163,6 +168,10 @@ PCR_COOL_S_PER_C = 1.0
 # cool_stop_margin_c: el giro del enfriamiento para en target + margen y el resto
 # (hasta target + 0.5) baja en pasivo. Más margen = menos undershoot y más cola
 # pasiva. Newn1 corrió con 9.5; con un margen distinto cool_s_per_c cambia.
+# Con el control adaptativo es solo la SEMILLA: el margen se aprende por corrida y por
+# objetivo (low / ext), porque la secuencia de parada del motor (STOP:0, go_zero,
+# espera de quietud: ~10 s) sigue enfriando y el undershoot depende del disco
+# (Newn12: margen 2 → mínimo 61.5 °C con low 68). docs/pcr_control_adaptativo.md §15.
 PCR_COOL_STOP_MARGIN_C = 5.5
 PCR_MAX_FAILED_CYCLES = 3  # max_failed_cycles: consecutivos con timeout → abortar (0 = nunca)
 # Pausa de los lazos de espera que antes giraban sin dormir. La temperatura llega
@@ -298,6 +307,24 @@ PCR_ADAPT_DEFAULTS = {
     # más de 1 °C). ±1 °C es la tolerancia del objetivo; con ±0.5 la espera tiene colas
     # largas (hasta 45 s en una denaturación de Newn4).
     "hold_arm_c": 1.0,
+    # Margen de parada del giro de enfriamiento APRENDIDO (solo adaptativo; semilla =
+    # pidControllerRPM.cool_stop_margin_c). spinMotorRPM_ramped no vuelve al parar: STOP:0
+    # + espera |rpm|/accel + 0.5 s, go_zero y ≥ 1.5 s de quietud suman ~10 s en los que
+    # el disco sigue girando y enfriando a ~0.9 °C/s, y el heater no puede arrancar (el
+    # hold empieza al volver). Newn12 (low 68, 800 rpm, accel 300, margen 2): la parada
+    # se disparaba a 70 °C y la temperatura caía sin quiebre hasta ~61.5 °C (undershoot
+    # ~6.5 °C) en los 39 ciclos; el heater arrancaba ~10 s después. El margen que da cero
+    # undershoot es ~lo que baja el disco en esa secuencia, y cambia con cada disco.
+    # Se aprende con T_ret, la temperatura justo al volver del giro: s = objetivo − T_ret
+    # (positivo = se pasó, negativo = paró antes de tiempo y queda cola pasiva), y
+    # margen += cool_learn·(s − cool_goal_c). Medir solo el mínimo no da señal cuando el
+    # margen es de más (la espera pasiva termina justo en el objetivo); T_ret informa
+    # hacia los dos lados. cool_learn 0 = margen fijo = la semilla, como el clásico.
+    "cool_learn": 0.5,
+    "cool_goal_c": 0.0,  # s buscado (°C): >0 apunta a quedar este poco bajo el objetivo (el hold lo recupera rápido)
+    "cool_margin_min": 0.0,
+    "cool_margin_max": 15.0,
+    "cool_step_max": 3.0,  # cambio máximo del margen por ciclo (°C; 0 = sin tope)
 }
 # Potencia plena mínima para que un pico POR ENCIMA del setpoint enseñe: con un corte
 # inmediato (la rampa arrancó ya pasada del corte) no se midió el calor en vuelo.
@@ -321,6 +348,10 @@ PCR_ADAPT_RATE_MIN_SPAN_S = 0.2
 PCR_ADAPT_JUMP_SPAN_S = 0.45
 PCR_ADAPT_LEARN_MAX_ERR_C = 0.75  # solo se aprende el duty de un hold cerca del setpoint
 PCR_ADAPT_LEARN_MIN_S = 2.0  # segunda mitad mínima del hold para aprender el duty
+# Giro de enfriamiento mínimo para aprender el margen: si la parada se dispara antes (la
+# condición ya se cumplía al entrar, el disco ni llegó a velocidad) T_ret no dice nada del
+# margen.
+PCR_ADAPT_COOL_MIN_SPIN_S = 1.0
 
 
 def _adaptive_cfg(d):
@@ -328,14 +359,17 @@ def _adaptive_cfg(d):
 
     No numérico o negativo → default. enabled > 0 lo activa. Los pesos de aprendizaje
     se recortan a [0, 1]; hold_win 0 → default (sin ventana no hay PWM). coast_step_max,
-    jump_cps y hold_pmax en 0 desactivan su tope o filtro.
+    jump_cps y hold_pmax en 0 desactivan su tope o filtro; cool_learn 0, el aprendizaje
+    del margen de enfriamiento (cool_step_max 0, su tope).
     """
     cfg = {k: _cfg_num(d, k, v) for k, v in PCR_ADAPT_DEFAULTS.items()}
     cfg["enabled"] = cfg["enabled"] > 0
     cfg["ff_learn"] = min(1.0, cfg["ff_learn"])
     cfg["coast_learn"] = min(1.0, cfg["coast_learn"])
+    cfg["cool_learn"] = min(1.0, cfg["cool_learn"])
     cfg["hold_win"] = cfg["hold_win"] or PCR_ADAPT_DEFAULTS["hold_win"]
     cfg["coast_max"] = max(cfg["coast_max"], cfg["coast_min"])
+    cfg["cool_margin_max"] = max(cfg["cool_margin_max"], cfg["cool_margin_min"])
     return cfg
 
 
@@ -676,6 +710,7 @@ class PCRFrame(ttk.Frame):
         self.adapt_cfg = _adaptive_cfg({})
         self._adapt_bias: dict = {}  # hold (h_high...) → duty de régimen aprendido
         self._adapt_coast: dict = {}  # rampa (high, ext, denat) → calor en vuelo (°C)
+        self._adapt_cool: dict = {}  # objetivo del enfriamiento (low, ext) → margen de parada (°C)
         self._adapt_denat_sp: "float | None" = None  # setpoint del h_denat aprendido
         self._adapt_ramp_expired = False  # la última rampa venció: el hold siguiente suelta el freno
         self._adapt_cool_expired = False  # el cooling venció: el reloj del hold arranca de inmediato
@@ -714,7 +749,7 @@ class PCRFrame(ttk.Frame):
         self.stop_event_motor: "threading.Event | None" = None
         self.stop_udp_listenner: "threading.Event | None" = None
         self.thread_experiment = None
-        self.client_temperature = None
+        self.client_temperature: "UdpClient | None" = None
         self.temp_update_counter = 0
         self._ui_poll_graph_counter = 0
         self._ui_poll_active = False
@@ -1983,6 +2018,9 @@ class PCRFrame(ttk.Frame):
         reajustar factor/piso con datos en vez de a ojo.
         """
         cfg = self.timeout_cfg
+        # Con el adaptativo aprendiendo el margen, "stop +X" es solo la semilla (lo
+        # aprendido va en la fila adaptive).
+        stop_seed = " seed" if self.adapt_cfg["enabled"] and self.adapt_cfg["cool_learn"] > 0 else ""
         events = "|".join(
             f"c{c} {code} {el:.1f}/{lim:.1f}s {temp:.1f}/{target:g}C"
             for c, code, el, lim, temp, target in self.phase_timeouts
@@ -1994,7 +2032,7 @@ class PCRFrame(ttk.Frame):
                 "timeout_cfg",
                 f"x{cfg['factor']:g} floor {cfg['floor_s']:g}s "
                 f"{cfg['s_per_c']:g}s/C cool {cfg['cool_s_per_c']:g}s/C "
-                f"stop +{self.cool_margin_c:g}C max_failed {cfg['max_failed']}",
+                f"stop +{self.cool_margin_c:g}C{stop_seed} max_failed {cfg['max_failed']}",
             ),
             ("failed_cycles", "|".join(str(c) for c in self.failed_cycles) or "none"),
             ("timeouts", events or "none"),
@@ -2010,10 +2048,22 @@ class PCRFrame(ttk.Frame):
             or "none"
         )
 
+    def _tc_rejected_meta(self):
+        """Lecturas de termocupla descartadas por el filtro de rango + salto del
+        cliente UDP (los dos protocolos de disco), como par de metadata ("range <n> /
+        jump <m>"); lista vacía si la corrida no llegó a crear el cliente.
+        _teardown_hardware solo detiene el cliente UDP (no suelta la referencia: se
+        reemplaza en la siguiente corrida), así que al guardar los contadores del hilo
+        ya terminado siguen ahí y no hace falta una foto."""
+        cli = self.client_temperature
+        if cli is None:
+            return []
+        return [("tc_rejected", f"range {cli.tc_rejected_range} / jump {cli.tc_rejected_jump}")]
+
     def _run_meta(self):
         """Metadata completa de la corrida: receta/config (fijada al arrancar) +
         lo medido al final (cómo terminó, cadencia, timeouts, cambios de PID,
-        frescura, adaptativo)."""
+        frescura, adaptativo, TC descartadas por el filtro de rango + salto)."""
         return (
             list(self.meta_pairs)
             + [("end", self._run_end)]
@@ -2021,6 +2071,7 @@ class PCRFrame(ttk.Frame):
             + self._timeouts_meta()
             + [("pid_changes", self._pid_changes_meta())]
             + [("adaptive", self._adaptive_summary())]
+            + self._tc_rejected_meta()
         )
 
     def save_data_temps_file(self):
@@ -2555,6 +2606,34 @@ class PCRFrame(ttk.Frame):
         seed = cfg["coast_init"] if pid_phase == "denat" else cfg["coast_init_cycle"]
         return self._adapt_coast.get(pid_phase, min(cfg["coast_max"], max(cfg["coast_min"], seed)))
 
+    def _adapt_cool_for(self, key):
+        """Margen de parada del giro de enfriamiento hacia `key` ("low" o "ext", el hold que
+        sigue): el aprendido en esta corrida o la semilla (cool_stop_margin_c, sin recortar:
+        con cool_learn 0 el margen es exactamente el de settings)."""
+        return self._adapt_cool.get(key, self.cool_margin_c)
+
+    def _adapt_cool_learn(self, key, cool_target, t_ret):
+        """Aprende el margen de parada del enfriamiento a partir de T_ret, la temperatura
+        justo al volver de _spin_motor (tras STOP:0, go_zero y la espera de quietud).
+
+        s = objetivo − T_ret: positivo = el disco siguió enfriando de más (undershoot),
+        negativo = paró antes de tiempo y queda una cola pasiva lenta. margen += cool_learn·
+        (s − cool_goal_c), con el paso recortado a cool_step_max y el margen a
+        [cool_margin_min, cool_margin_max]. Se usa T_ret y no el mínimo de la temperatura:
+        con un margen de más el mínimo es el objetivo mismo (la espera pasiva termina ahí)
+        y no da señal, mientras que T_ret informa hacia los dos lados.
+        """
+        cfg = self.adapt_cfg
+        margin = self._adapt_cool_for(key)
+        step = cfg["cool_learn"] * ((cool_target - t_ret) - cfg["cool_goal_c"])
+        if cfg["cool_step_max"] > 0:
+            step = max(-cfg["cool_step_max"], min(cfg["cool_step_max"], step))
+        self._adapt_cool[key] = min(cfg["cool_margin_max"], max(cfg["cool_margin_min"], margin + step))
+        print(
+            f"Adaptive cool {key}: T_ret {t_ret:.1f} °C (target {cool_target:g}) "
+            f"→ margin {self._adapt_cool[key]:.1f} °C"
+        )
+
     def _ramp_adaptive(self, setpoint, pid_phase, ts, break_if_below, deadline):
         """Rampa del control adaptativo. True si terminó (pico o stop), False si venció.
 
@@ -2769,13 +2848,16 @@ class PCRFrame(ttk.Frame):
             return "off"
         bias = " ".join(f"{k} {v:.3f}" for k, v in sorted(self._adapt_bias.items())) or "none"
         coast = " ".join(f"{k} {v:.1f}" for k, v in sorted(self._adapt_coast.items())) or "none"
+        cool = " ".join(f"{k} {v:.1f}" for k, v in sorted(self._adapt_cool.items())) or "none"
         return (
             f"on ff {cfg['ff_slope']:g}/{cfg['ff_t0']:g}C learn {cfg['ff_learn']:g}"
             f" hold kp {cfg['hold_kp']:g} ki {cfg['hold_ki']:g} imax {cfg['hold_imax']:g}"
             f" pmax {cfg['hold_pmax']:g} arm {cfg['hold_arm_c']:g}C"
             f" coast init {cfg['coast_init']:g}/{cfg['coast_init_cycle']:g}C learn {cfg['coast_learn']:g}"
             f" step {cfg['coast_step_max']:g}C jump {cfg['jump_cps']:g}C/s margin {cfg['coast_margin']:g}C"
-            f" | bias {bias} | coast {coast}"
+            f" cool seed {self.cool_margin_c:g}C learn {cfg['cool_learn']:g} goal {cfg['cool_goal_c']:g}C"
+            f" step {cfg['cool_step_max']:g}C range {cfg['cool_margin_min']:g}-{cfg['cool_margin_max']:g}C"
+            f" | bias {bias} | coast {coast} | cool {cool}"
         )
 
     def _hold_phase(self, phase, setpoint, duration, ts, code=None):
@@ -2996,16 +3078,45 @@ class PCRFrame(ttk.Frame):
                 # restituye el stop del motor (el clear lo había borrado).
                 self.stop_event_motor.set()  # pyrefly: ignore
                 return
-            self._spin_motor(
-                direction,
-                rpm,
-                ts,
-                acceleration,
-                None,
-                lambda: self.stop_udp_listenner.is_set()  # pyrefly: ignore
-                or self.temp <= cool_target
-                or self.temp < cool_target + self.cool_margin_c
-                or _expired(),
+            # Margen de parada: el fijo de settings (cool_stop_margin_c) o, con el
+            # adaptativo, el aprendido para este objetivo (la semilla es el fijo, §15 de
+            # docs/pcr_control_adaptativo.md). Se fija antes de girar: no cambia en el giro.
+            cool_key = "low" if not _skip(time_low) else "ext"
+            adaptive = self.adapt_cfg["enabled"]
+            margin_c = self._adapt_cool_for(cool_key) if adaptive else self.cool_margin_c
+            stopped: dict = {}  # primera cláusula que paró el giro y cuándo
+            target_c: float = cool_target  # estrechado a float (el cierre pierde el chequeo de None)
+
+            def _stop_spin():
+                # Mismas cláusulas y orden que antes; solo anota cuál disparó (T_ret solo
+                # enseña si fue la temperatura, no un Stop ni el vencimiento).
+                if self._stopping():
+                    why = "stop"
+                else:
+                    temp = self.temp
+                    if temp <= target_c or temp < target_c + margin_c:
+                        why = "temp"
+                    elif _expired():
+                        why = "expired"
+                    else:
+                        return False
+                stopped.setdefault("why", why)
+                stopped.setdefault("t", time.monotonic())
+                return True
+
+            t_spin = time.monotonic()
+            self._spin_motor(direction, rpm, ts, acceleration, None, _stop_spin)
+            # T_ret: lo que ve el control al volver del giro (el motor tarda ~10 s en
+            # volver y el disco sigue enfriando). El sello antes que la temperatura.
+            ts_ret = self.temp_ts
+            t_ret = self.temp
+            learn_cool = (
+                adaptive
+                and self.adapt_cfg["cool_learn"] > 0
+                and stopped.get("why") == "temp"
+                and stopped["t"] - t_spin >= PCR_ADAPT_COOL_MIN_SPIN_S
+                and time.monotonic() - ts_ret <= max(ts, self.fresh_age_s)
+                and not _expired()
             )
 
             print(self.temp, "cool target....dis")
@@ -3021,6 +3132,9 @@ class PCRFrame(ttk.Frame):
                 self._adapt_cool_expired = True
             else:
                 print(f"Temperature reached: {self.temp} °C")
+            # Un cooling vencido (en el giro o en la espera pasiva) o un Stop no enseñan.
+            if learn_cool and not self._adapt_cool_expired and not self._stopping():
+                self._adapt_cool_learn(cool_key, cool_target, t_ret)
         if self._stopping():
             return
 
@@ -3189,15 +3303,17 @@ class PCRFrame(ttk.Frame):
         self.fluor_cfg = _fluor_cfg(settings.get("pcr_fluorescence", {}))
         self.cool_margin_c = _cfg_num(pidGains, "cool_stop_margin_c", PCR_COOL_STOP_MARGIN_C)
         self.adapt_cfg = _adaptive_cfg(settings.get("pcr_adaptive", {}))
-        self._adapt_bias, self._adapt_coast = {}, {}  # disco nuevo → se aprende de cero
+        self._adapt_bias, self._adapt_coast, self._adapt_cool = {}, {}, {}  # disco nuevo → se aprende de cero
         self.pid_changes, self._pid_used = [], {}  # ediciones de ganancias de esta corrida
         self._adapt_denat_sp, self._adapt_ramp_expired, self._adapt_cool_expired = None, False, False
         # 0 no tiene sentido (abortaría si la primera lectura no llegó ya) → default.
         start_wait_s = (
             _cfg_num(pidGains, "temp_start_wait_s", PCR_TEMP_START_WAIT_S) or PCR_TEMP_START_WAIT_S
         )
+        cool_learned = self.adapt_cfg["enabled"] and self.adapt_cfg["cool_learn"] > 0
         print(
             f"Phase timeout config: {self.timeout_cfg} | cool stop: +{self.cool_margin_c} C"
+            f"{' (seed, learned per run)' if cool_learned else ''}"
             f" | freshness: {self.fresh_cfg}"
             f" | start wait: {start_wait_s} s | fluorescence: {self.fluor_cfg}"
         )
@@ -3280,6 +3396,7 @@ class PCRFrame(ttk.Frame):
             stop_event=self.stop_udp_listenner,
             save_data=False,
             disc_protocol=disc_protocol,  # TEMP: comparación old↔new
+            tc_filter=read_disc_tc_filter(disc_protocol),
         )
         self.client_temperature.start()
         self._enter_phase("initial")

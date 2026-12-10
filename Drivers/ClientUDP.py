@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 import datetime
 import json
+import math
 import socket
 import threading
 import time
@@ -8,10 +9,15 @@ from dataclasses import dataclass
 from typing import Callable, Optional
 
 from templates.constants import secrets
-from templates.utils import experiment_dir
+
+# TC_FILTER_NEW_DEFAULTS / TC_FILTER_OLD_DEFAULTS (rango + salto de la termocupla de
+# cada disco) viven en templates.utils, que es la fuente única (también alimenta
+# DEFAULT_SETTINGS); el porqué de cada umbral está allí. El viejo es TEMP: comparación
+# old↔new, remover tras diagnóstico.
+from templates.utils import TC_FILTER_NEW_DEFAULTS, TC_FILTER_OLD_DEFAULTS, experiment_dir
 
 __author__ = "Edisson Naula"
-__date__ = "$ 02/12/2026 $"
+__date__ = "$ 08/12/2026 $"
 
 
 @dataclass
@@ -26,11 +32,14 @@ def _parse_temp(raw) -> Optional[float]:
     El disco emite ``t_amb:t_obj:t_tc``; cualquier campo puede llegar como el
     literal ``"None"`` / ``"NS"`` (sensor ausente o con error), así que la
     conversión tolera basura y devuelve None en lugar de reventar el parseo.
+    ``float()`` sí parsea "nan" / "inf" / "-inf": no son una medición, así que
+    también son None (sensor ausente).
     """
     try:
-        return float(raw)
+        v = float(raw)
     except (TypeError, ValueError):
         return None
+    return v if math.isfinite(v) else None
 
 
 class UdpClient:
@@ -60,6 +69,7 @@ class UdpClient:
         on_timeout: Optional[Callable[[], None]] = None,
         # TEMP: comparación old↔new, remover tras diagnóstico
         disc_protocol: str = "new",
+        tc_filter: "dict | None" = None,
     ):
         """
         :param port: UDP port to bind.
@@ -72,6 +82,15 @@ class UdpClient:
         :param parse_float: If True, tries to parse payload as float and prints it.
         :param disc_protocol: "new" (default) = payload "UDP:t_amb:t_obj:t_tc";
             "old" = float pelón con la termocupla del montaje viejo (TEMP).
+        :param tc_filter: parámetros del filtro de la termocupla (ambos protocolos), que
+            se mezclan sobre los defaults del protocolo: TC_FILTER_NEW_DEFAULTS para
+            "new", TC_FILTER_OLD_DEFAULTS para "old" (cada disco tiene su propia
+            configuración). Claves: min_c y max_c (rango plausible, °C), jump_c (salto
+            máximo entre lecturas aceptadas consecutivas, °C por lectura; 0 = sin
+            filtro de salto) y jump_accept_n (lecturas seguidas coherentes que re-anclan
+            tras un salto; menor que 1 se toma como 1). Una lectura descartada llega
+            como None (igual que "sensor ausente") y suma a tc_rejected_range /
+            tc_rejected_jump. Solo se filtra la termocupla: los campos IR no.
         """
         self.port = port
         self.buffer_size = buffer_size
@@ -108,6 +127,80 @@ class UdpClient:
         # Protocolo del disco: lo fija quien construye el cliente (este driver es
         # compartido y no lee settings).
         self.disc_protocol = disc_protocol
+        # Filtro de rango + salto de la TC (_filter_tc), el mismo para los dos protocolos
+        # pero con los defaults de cada disco (el viejo es TEMP: comparación old↔new). El
+        # estado lo toca solo el hilo receptor; los contadores son públicos para quien
+        # guarde la corrida (PcrFrame los vuelca a la metadata).
+        defaults = TC_FILTER_OLD_DEFAULTS if disc_protocol == "old" else TC_FILTER_NEW_DEFAULTS
+        cfg = {**defaults, **(tc_filter or {})}
+        self._tc_min_c = float(cfg["min_c"])
+        self._tc_max_c = float(cfg["max_c"])
+        self._tc_jump_c = float(cfg["jump_c"])
+        self._tc_accept_n = max(1, int(cfg["jump_accept_n"]))
+        self._tc_last: "float | None" = None  # última TC aceptada
+        self._tc_cand: "float | None" = None  # candidata de un posible salto
+        self._tc_cand_n = 0  # lecturas seguidas coherentes con la candidata
+        self._tc_rej_streak = 0  # rechazos consecutivos (los logs salen por flancos)
+        self.tc_rejected_range = 0
+        self.tc_rejected_jump = 0
+
+    def _tc_log_reject(self, kind: str, v: float):
+        """Log por flanco: solo el primer rechazo de una racha, no uno por lectura."""
+        if self._tc_rej_streak == 0:
+            last = f"{self._tc_last:.2f}" if self._tc_last is not None else "ninguna"
+            print(f"[UdpClient] TC descartada ({kind}): {v:.2f} (última aceptada {last})")
+        self._tc_rej_streak += 1
+
+    def _tc_log_accept(self, v: float, last: "float | None", reanchor: bool):
+        """Log por flanco al volver a aceptar tras >= 1 rechazo (o al re-anclar)."""
+        n = self._tc_rej_streak
+        self._tc_rej_streak = 0
+        if reanchor:
+            print(
+                f"[UdpClient] TC re-anclada en {v:.2f} (última aceptada {last:.2f}): "
+                f"{self._tc_accept_n} lecturas seguidas coherentes tras {n} descartadas"
+            )
+        elif n:
+            print(f"[UdpClient] TC aceptada de nuevo: {v:.2f} tras {n} descartadas")
+
+    def _filter_tc(self, v: float) -> "float | None":
+        """Filtro de rango + salto de la termocupla (los dos protocolos de disco).
+
+        Devuelve v si se acepta o None si se descarta (cuenta tc_rejected_range o
+        tc_rejected_jump). Lo llama solo el hilo receptor, con la lectura ya parseada
+        y finita (_parse_temp descarta NaN/inf).
+
+        - Fuera de [min_c, max_c]: rechazo "rango"; no toca la última aceptada ni la
+          racha de salto (una lectura fuera de rango nunca es candidata a re-anclar).
+        - Con última aceptada y salto mayor que jump_c: posible salto; se acepta (y se
+          re-ancla) solo si la misma lectura nueva persiste jump_accept_n veces
+          seguidas (lecturas coherentes entre sí, a menos de jump_c de la candidata);
+          si no, rechazo "salto".
+        - Si no, se acepta. La primera lectura solo pasa por el rango.
+        """
+        last = self._tc_last
+        if not (self._tc_min_c <= v <= self._tc_max_c):
+            self.tc_rejected_range += 1
+            self._tc_log_reject("rango", v)
+            return None
+        reanchor = False
+        if last is not None and self._tc_jump_c > 0 and abs(v - last) > self._tc_jump_c:
+            cand = self._tc_cand
+            if cand is None or abs(v - cand) > self._tc_jump_c:
+                self._tc_cand = v
+                self._tc_cand_n = 1
+            else:
+                self._tc_cand_n += 1
+            if self._tc_cand_n < self._tc_accept_n:
+                self.tc_rejected_jump += 1
+                self._tc_log_reject("salto", v)
+                return None
+            reanchor = True
+        self._tc_log_accept(v, last, reanchor)
+        self._tc_last = v
+        self._tc_cand = None
+        self._tc_cand_n = 0
+        return v
 
     def _create_socket(self):
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -236,10 +329,8 @@ class UdpClient:
                 # TEMP: comparación old↔new, remover tras diagnóstico
                 if self.disc_protocol == "old":
                     # Disco viejo: el datagrama es la termocupla como float pelón (sin
-                    # prefijo "UDP:" ni "\n"). Parseo tolerante: basura/NaN → None.
+                    # prefijo "UDP:" ni "\n"). Parseo tolerante: basura/NaN/inf → None.
                     t_tc = _parse_temp(text.strip())
-                    if t_tc is not None and t_tc != t_tc:
-                        t_tc = None  # float("nan") sí parsea: se descarta aquí (NaN != NaN)
                     t_amb = None
                     t_obj = None
                 else:
@@ -254,6 +345,15 @@ class UdpClient:
                     t_amb = _parse_temp(temps[0]) if len(temps) > 0 else None
                     t_obj = _parse_temp(temps[1]) if len(temps) > 1 else None
                     t_tc = _parse_temp(temps[2]) if len(temps) > 2 else None
+
+                if t_tc is not None:
+                    # Rango + salto de la termocupla, en los dos protocolos: el MAX31855
+                    # (new) y el Adafruit readCelsius (old) pueden entregar un número
+                    # físicamente imposible sin bit de falla (Newn12: 580.00 °C aislado).
+                    # Un rechazo sigue el camino de "sensor ausente" (None): no toca
+                    # latest_temp ni data_temps, y el consumidor no lo toma por fresco.
+                    # Los campos IR no se filtran aquí.
+                    t_tc = self._filter_tc(t_tc)
 
                 now = time.time()
                 self.status_disc = True

@@ -10,7 +10,7 @@ from ui.ConfigFrame import ConfigFrame
 from ui.TemperatureFrame import TemperatureFrame
 
 # TEMP: comparación old↔new, remover tras diagnóstico
-from templates.utils import read_disc_protocol
+from templates.utils import read_disc_protocol, read_disc_tc_filter
 
 import platform
 import time
@@ -397,6 +397,8 @@ class MainGUI(ttk.Window):
             self.client_tester.stop()
             self.client_tester = None
             return
+        # TEMP: comparación old↔new — se lee una vez: fija el parser y el filtro de la TC
+        disc_protocol = read_disc_protocol()
         self.client_tester = UdpClient(
             port=5005,
             buffer_size=512,
@@ -408,7 +410,8 @@ class MainGUI(ttk.Window):
             auto_stop_after_sec=5.0,  # solo para test de conexión: se cierra si no llega broadcast
             on_timeout=self.on_test_timeout,
             # TEMP: comparación old↔new — sin esto el disco viejo (float pelón) se descarta
-            disc_protocol=read_disc_protocol(),
+            disc_protocol=disc_protocol,
+            tc_filter=read_disc_tc_filter(disc_protocol),
         )
         self.client_tester.start()
 

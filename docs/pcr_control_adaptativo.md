@@ -13,6 +13,8 @@
 > **06/11/2026, reloj del *hold* (§13):** el tiempo del *hold* contaba desde que la rampa entregaba, antes de llegar al setpoint. Ahora arranca a ±`hold_arm_c` (1 °C) del setpoint. Falta validarlo en el equipo.
 >
 > **30/11/2026, correcciones de control (§14):** el reloj del *hold* tiene red finita aun con `phase_timeout_factor 0`, el *hold* de low arranca de inmediato tras un `cooling` vencido, y la tasa de fin de subida sale de lecturas distintas. Implementado y probado solo en simulación/banco; pendiente de validar en el equipo.
+>
+> **10/12/2026, margen de enfriamiento aprendido (§15):** la secuencia de parada del motor dura ~10 s con el disco enfriando, y en Newn12 el margen fijo de 2 °C dejaba el mínimo ~6.5 °C bajo el objetivo. Con el adaptativo, el margen de parada se aprende por corrida a partir de la temperatura al volver el motor. Implementado y probado solo en el banco; pendiente de validar en el equipo.
 
 Archivo: [ui/PcrFrame.py](../ui/PcrFrame.py) (`_ramp_adaptive`, `_hold_adaptive`,
 `_adaptive_cfg`). Config: `settings.json` → `pcr_adaptive`. **Apagado por defecto.**
@@ -113,6 +115,9 @@ Pi; el default del repo sigue en 0.
 | `hold_tband`, `hold_win` | 0.05, 0.05 | banda (sin P) y ventana de PWM (s) |
 | `hold_pmax` | 0.3 | tope de la potencia del *hold* sobre el *feed-forward* (0 = sin tope) |
 | `hold_arm_c` | 1 °C | el reloj del *hold* arranca a ±este valor del setpoint (0 = desde la entrada, como antes; §13) |
+| `cool_learn` | 0.5 | ganancia del margen de parada del enfriamiento (0 = margen fijo = `cool_stop_margin_c`; §15) |
+| `cool_goal_c`, `cool_step_max` | 0 °C, 3 °C | `s = objetivo − T_ret` buscado (>0 = quedar algo bajo el objetivo) y cambio máximo por ciclo (0 = sin tope) |
+| `cool_margin_min`, `cool_margin_max` | 0, 15 °C | límites del margen aprendido |
 | `coast_init` | 4 °C | calor en vuelo supuesto en la rampa de denat (una por corrida) |
 | `coast_init_cycle` | 8 °C | ídem en high y ext antes de medir (26/10: convergió a 6.3–9.8) |
 | `coast_learn` | 0.5 | ganancia: coast += coast_learn·(pico − setpoint) |
@@ -135,10 +140,12 @@ equipo.
   rampa con salto del termopar imprime
   `…, peak 92.3 °C, rise 31 °C/s (thermocouple jump) → coast kept`. Si el *hold* tardó en
   llegar: `Adaptive h_high: within ±1 °C after 1.3 s → hold clock started` (o
-  `not within ±1 °C after 20.0 s → hold clock started anyway`, §13).
+  `not within ±1 °C after 20.0 s → hold clock started anyway`, §13). Cada enfriamiento que
+  enseña imprime `Adaptive cool low: T_ret 61.3 °C (target 68) → margin 5.0 °C` (§15).
 - **Metadata** (fila `adaptive`): `off`, o la config y lo aprendido al final
   (`on … pmax 0.4 coast init 8/8C learn 0.5 step 2C jump 20C/s margin 0.5C | bias h_high 0.212 … |
-  coast ext 7.0 high 7.1`). `an_adaptive.py` solo lee la parte desde `| bias`.
+  coast ext 7.0 high 7.1`; desde el 10/12 trae también `cool seed … range …` en la config y
+  `| cool low 10.8` al final, §15). `an_adaptive.py` solo lee la parte desde `| bias`.
 - **Columnas** `phase` y `heater_on_s`: con ellas se reconstruye cada corte y cada duty.
 
 ## 5. Verificación (sin equipo)
@@ -1079,5 +1086,131 @@ que la temperatura ([pcr_temperature_control.md](pcr_temperature_control.md) §1
       PWM y por `break_if_below` ([pcr_temperature_control.md](pcr_temperature_control.md) §1, §3),
       así que conviene A/B ([pcr_pendientes.md](pcr_pendientes.md) punto 19).
 
+## 15. Margen de parada del enfriamiento aprendido (10/12/2026)
+
+**Implementado el 10/12/2026 y verificado solo en el banco de tiempo virtual; pendiente de
+validar en el equipo.** Aplica únicamente con `enabled 1`: apagado, el enfriamiento usa el
+`cool_stop_margin_c` fijo de siempre y no toca nada de esto.
+
+**Lo medido (Newn12, 08/12/2026, adaptativo).** Receta 90 / 68 °C, 800 rpm, aceleración 300,
+`cool_stop_margin_c` 2.0, 40 ciclos (39 medidos, c2–c40). En cada ciclo la condición de parada
+se cumple al cruzar 70 °C (68 + 2) y la temperatura sigue bajando sin quiebre:
+
+| | mediana | rango |
+|---|:-:|:-:|
+| mínimo tras el cruce de 70 °C | **61.5 °C** (≈ 6.5 °C bajo el objetivo) | 57.0 – 62.9 |
+| segundos del cruce de 70 °C al mínimo | 9.8 s | 8.0 – 10.4 |
+| segundos del cruce al fin de la fase `cooling` | 12.3 s | 10.4 – 13.2 |
+
+Son 8.5 °C en 9.8 s, ≈ 0.9 °C/s. El heater arranca **9.55 s** después del cruce (desv. 0.04 s:
+justo cuando el motor regresa) y el *hold* de low sube de nuevo a 67 °C en 2.5 s de mediana
+desde el mínimo.
+
+**Causa.** `spinMotorRPM_ramped` ([DriverStepperSys.py:73-94](../Drivers/DriverStepperSys.py#L73))
+**no regresa al cumplirse `stop_func`**: manda `STOP:0` y duerme `|rpm|/accel + 0.5` (3.2 s a
+800 rpm y 300), hace `go_zero(50)` y espera ≥ 1.5 s de quietud (3 lecturas de 0 rpm cada 0.5 s,
+más el homing). Son ~10 s con el disco aún girando, y el *hold* empieza al volver. Así que el
+margen de parada tiene que cubrir **lo que baja el disco durante esa secuencia**, no una cola
+pasiva de unos grados, y eso cambia con cada disco (pendiente 12: disco nuevo por corrida).
+
+**Decisión (usuario, 10/12/2026): aprender el margen** (opción B), por corrida y por objetivo.
+
+**Diseño** ([PcrFrame.py:2609](../ui/PcrFrame.py#L2609) `_adapt_cool_for`/`_adapt_cool_learn`,
+bloque de `cooling` de `_run_cycle`, [PcrFrame.py:3090](../ui/PcrFrame.py#L3090)):
+
+- **Estado:** `_adapt_cool`, un margen por objetivo del enfriamiento: `"low"` si se enfría a
+  `low_temp`, `"ext"` si el low se omite y se enfría a `ext_temp`. Se reinicia en cada corrida
+  junto con `_adapt_bias` y `_adapt_coast`. **Semilla = `cool_stop_margin_c`**, sin recortar: con
+  `cool_learn 0` el margen es exactamente el de settings.
+- **Señal, `T_ret`:** la temperatura que ve el control justo cuando `_spin_motor` regresa (el
+  sello `temp_ts` antes que `self.temp`). `s = objetivo − T_ret`: positivo = el disco siguió
+  enfriando de más (undershoot), negativo = paró antes de tiempo y queda una cola pasiva lenta.
+- **Actualización:** `margen += cool_learn · (s − cool_goal_c)`, con el paso recortado a
+  `cool_step_max` y el margen a `[cool_margin_min, cool_margin_max]`. Con `cool_learn` 0.5 el
+  error se reduce a la mitad por ciclo (tras los pasos topados por `cool_step_max`).
+- **Por qué `T_ret` y no el mínimo.** El mínimo solo informa cuando el margen es **corto**: con un
+  margen de más, la espera pasiva termina justo en el objetivo, el mínimo es el objetivo mismo y
+  no hay señal para bajar el margen. `T_ret` informa hacia los dos lados: queda por encima del
+  objetivo cuando el motor paró demasiado pronto.
+- **No aprende** si: hubo un Stop, el giro terminó por el vencimiento y no por la temperatura
+  (el `stop_func` anota cuál cláusula disparó primero), `_expired()` al volver, el `cooling`
+  venció en la espera pasiva (`_adapt_cool_expired`), la lectura al volver está vieja
+  (`max(ts, fresh_age_s)`), o el giro duró menos de `PCR_ADAPT_COOL_MIN_SPIN_S` (1 s: la
+  condición del margen ya se cumplía al entrar y `T_ret` no dice nada del margen).
+- **Registro:** una línea por paso,
+  `Adaptive cool low: T_ret 61.3 °C (target 68) → margin 5.0 °C`. La fila `adaptive` de la
+  metadata lleva la config (`cool seed 2C learn 0.5 goal 0C step 3C range 0-15C`) y, al final,
+  lo aprendido (`| cool low 10.8`). En `timeout_cfg`, `stop +2C seed` avisa de que el valor
+  fijo es solo la semilla.
+
+**Claves nuevas** (`pcr_adaptive`, también en `DEFAULT_SETTINGS` y `resources/settings.json`):
+
+| clave | default | significado |
+|-------|:-:|-------------|
+| `cool_learn` | 0.5 | ganancia del margen (0 = no aprende: margen fijo = `cool_stop_margin_c`) |
+| `cool_goal_c` | 0 °C | `s` buscado: >0 apunta a quedar este poco bajo el objetivo (el *hold* lo recupera en segundos, la cola pasiva no) |
+| `cool_margin_min`, `cool_margin_max` | 0, 15 °C | límites del margen aprendido |
+| `cool_step_max` | 3 °C | cambio máximo por ciclo (0 = sin tope) |
+
+**Banco** (`_run_cycle` **real** en tiempo virtual; `_spin_motor` sustituido por un doble que
+gira hasta que `stop_func` lo pide y luego **bloquea 10 s** de secuencia de parada con el disco
+enfriando; planta N4a con el duty de régimen de Newn12; arnés en la scratchpad, con el disco y
+el reloj de `test_adaptive_nov.py`). Semilla 2 (la de Newn12), seed 1, undershoot visto = lo que
+guardaría la columna de temperatura:
+
+| ciclo | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8–12 |
+|---|:-:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|
+| margen usado (°C) | 2.0 | 5.0 | 7.5 | 9.3 | 10.2 | 10.8 | 11.2 | 11.2–11.4 |
+| `T_ret` (°C) | 60.4 | 62.9 | 64.5 | 66.1 | 66.9 | 67.2 | 67.9 | 67.6–68.2 |
+| undershoot (°C) | 8.2 | 5.5 | 4.2 | 2.5 | 2.0 | 1.8 | 1.2 | 0.8–1.3 |
+
+- En 3 semillas, ciclos 8–12: `T_ret` 67.9 de media, margen 11.3, undershoot visto 0.95–1.00 °C
+  (1.3 °C sobre la temperatura real de la muestra simulada, que el termopar ve con retraso). Es un
+  **punto fijo que depende de la planta**: en el banco, 9.4 °C de caída desde 70 °C a margen 2
+  (Newn12: 8.5 °C) y la caída **crece** con la temperatura de parada, así que en Newn12 se espera
+  un margen de ~10 °C, dentro del tope de 15 (estimación, no medida). La fase `cooling` pasó de
+  34.6 s a 18.7 s por ciclo.
+- Semilla demasiado grande: con una secuencia de parada de 4 s, la semilla 12 baja a 9.0, 6.9,
+  5.9, 5.3, 4.9 … 4.3 °C en 12 ciclos y el heater, que esperaba 10 s una cola pasiva en el
+  ciclo 1, deja de esperar desde el ciclo 6; la semilla 2 sube a 4.3. Con la secuencia de 10 s
+  la semilla 12 está casi en el punto fijo (11.4–11.8) y casi no se mueve.
+- Objetivo `ext` (low omitido, objetivo 66 °C): mismo comportamiento, margen 10.8 en 8 ciclos.
+- **Sin aprender:** Stop a mitad del giro, lectura vieja al volver, `cooling` vencido (plazo de
+  3 s) y giro de 0 s (semilla 30): `_adapt_cool` queda vacío y no se imprime ningún
+  `Adaptive cool`.
+- **Clásico intacto:** con `enabled 0`, temperatura, heater y fases **bit a bit iguales** a
+  las del `PcrFrame` de `HEAD` (2 semillas × 6 ciclos); margen siempre 2.0 y ningún `Adaptive
+  cool`. Con `cool_learn 0` y adaptativo, el margen no se mueve (2.0 en los 8 ciclos), la fila
+  `adaptive` termina en `| cool none` y los datos son bit a bit iguales a los de `HEAD` con el
+  mismo control adaptativo.
+- `test_adaptive_nov.py final` sigue corriendo (su `make_frame`, en `test_adaptive_26oct.py`,
+  ahora también inicializa `_adapt_cool` y `cool_margin_c`, que usa `_adaptive_summary`).
+
+**Límites y cosas a tener presentes:**
+
+- El aprendizaje empieza con la semilla: los primeros ~5 ciclos aún tienen undershoot (≤ 2 °C
+  desde el 5.º en el banco). Si se quiere menos, subir `cool_stop_margin_c` del Pi a ~8–10 acerca
+  la semilla, pero **también cambia el clásico** (es el mismo valor fijo).
+- `T_ret` es la EMA del termopar. Con su retraso, `T_ret ≈ objetivo` deja la muestra algo por
+  debajo (en el banco, `T_ret` vista 67.7–68.2 contra 66.4–67.1 °C reales). `cool_goal_c` solo
+  puede ser ≥ 0: `_cfg_num` manda los negativos al default, así que no se puede apuntar a quedar
+  *sobre* el objetivo.
+- `T_ret` varía ~±0.3 °C de ciclo a ciclo en el banco (cada parada deja el disco en un ángulo
+  distinto). Si en el equipo el margen oscilara más, bajar `cool_learn` (p. ej. 0.3; sugerencia,
+  sin probar).
+- Con un margen alto el motor para con el disco aún caliente y la fase `cooling` se acorta: el
+  `cool_s_per_c` de 1.0 s/°C (medido con margen 9.5) probablemente sobra, y la preview y la ETA
+  lo siguen usando. No se tocó.
+
+**Por validar en el equipo:**
+
+- [ ] La consola imprime un `Adaptive cool low: …` por ciclo y `T_ret` converge a ~el objetivo
+      (±1 °C) en ~6 ciclos; el margen aprendido queda por debajo de `cool_margin_max` 15.
+- [ ] En los datos, el mínimo de `cooling`/`low_hold` ya no baja ~6 °C bajo el objetivo, y el
+      heater arranca al volver el motor sin una espera pasiva larga.
+- [ ] Ningún `cooling` vencido nuevo (el plazo es el mismo) y `T_ret` no oscila ±2 °C de un
+      ciclo al siguiente.
+- [ ] `adaptive` en la metadata termina en `| cool low <margen>`.
+
 __author__ = "Edisson A. Naula"
-__date__ = "$ 30/11/2026 $"
+__date__ = "$ 10/12/2026 $"

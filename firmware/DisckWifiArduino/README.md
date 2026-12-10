@@ -14,6 +14,8 @@ Además contesta el último valor por HTTP en el puerto 80.
 > (Raspberry ↔ Wemos ↔ Pico ↔ EmStat). El payload es un **número plano** como texto
 > (`udp.print(temperature)`), no el formato `UDP:<a>:<b>:<temp>` del disco actual; la app
 > Python lo entiende con `disc_protocol=old` en `ClientUDP` o vía `ClientUDP.latest_float()`.
+>
+> ⚠️ **07/12/2026** — `readCelsius()` solo da `NAN` con bit de falla; una lectura SPI corrupta sale como **número** (−56.25, −56.0, −0.25 °C entre lecturas de ~72). Desde el 08/12 la app la descarta con un filtro de rango + salto en la rama `old` ([mlx90614_fiabilidad_lectura.md §7](../../docs/mlx90614_fiabilidad_lectura.md)).
 
 > 📌 **02/09/2026** — pasó de unicast a una IP fija (`receiverIP = "10.55.63.151"`) a
 > **broadcast dirigido** de la subred. Ya no hay que editar el sketch cuando cambia la IP del
@@ -81,4 +83,4 @@ texto plano. Sirve para comprobar la lectura desde el navegador del portátil.
 ---
 
 __author__ = "Edisson A. Naula"
-__date__ = "$ 07/12/2026 $"
+__date__ = "$ 08/12/2026 $"

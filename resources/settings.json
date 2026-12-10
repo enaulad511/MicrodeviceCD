@@ -103,6 +103,11 @@
         "jump_cps": 20.0,
         "hold_pmax": 0.4,
         "coast_margin": 0.5,
-        "hold_arm_c": 1.0
+        "hold_arm_c": 1.0,
+        "cool_learn": 0.5,
+        "cool_goal_c": 0.0,
+        "cool_margin_min": 0.0,
+        "cool_margin_max": 15.0,
+        "cool_step_max": 3.0
     }
 }

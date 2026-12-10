@@ -195,7 +195,9 @@ El motor **para en `cool_target + cool_stop_margin_c`** (`settings.json` →
 `pidControllerRPM`, default `5.5` °C, también en `DEFAULT_SETTINGS`) y de ahí hasta
 `cool_target + 0.5` el disco baja en pasivo. Se lee una vez por corrida en
 `experiment_pcr` (no numérico o negativo → default; `0` = girar hasta el objetivo) y
-queda en la metadata del CSV (`stop +5.5C` dentro de `-timeout_cfg`). Historial: 5.5 →
+queda en la metadata del CSV (`stop +5.5C` dentro de `-timeout_cfg`; con el adaptativo es solo la
+**semilla** de un margen que se aprende por corrida, [pcr_control_adaptativo.md](pcr_control_adaptativo.md)
+§15). Historial: 5.5 →
 9.5 (07/05/2026, `fix low stip`) → 5.5 (21/10/2026, ahora configurable). Más margen
 reduce el *undershoot* pero alarga la cola pasiva; `cool_s_per_c` se midió en Newn1 con
 9.5, así que con otro margen conviene volver a medirlo

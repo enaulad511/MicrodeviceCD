@@ -25,7 +25,7 @@ from templates.utils import (
 )
 
 # TEMP: comparación old↔new, remover tras diagnóstico
-from templates.utils import read_disc_protocol
+from templates.utils import read_disc_protocol, read_disc_tc_filter
 from templates.xlsx_io import XLSX_FILETYPES, write_workbook, xlsx_path
 from ui.KeyboardFrame import NumericKeyboard
 
@@ -178,6 +178,8 @@ class TemperatureFrame(ttk.Frame):
         if self.running:
             print("Already reading")
             return
+        # TEMP: comparación old↔new — se lee una vez: fija el parser y el filtro de la TC
+        disc_protocol = read_disc_protocol()
         self.client = UdpClient(
             port=5005,
             buffer_size=512,
@@ -187,7 +189,8 @@ class TemperatureFrame(ttk.Frame):
             on_message=lambda t, a, t_d: self._on_udp_message(t, a, t_d),
             parse_float=True,  # Arduino sends a numeric string
             # TEMP: comparación old↔new — sin esto el disco viejo (float pelón) se descarta
-            disc_protocol=read_disc_protocol(),
+            disc_protocol=disc_protocol,
+            tc_filter=read_disc_tc_filter(disc_protocol),
         )
         try:
             intervalo = int(self.interval_entry.get())

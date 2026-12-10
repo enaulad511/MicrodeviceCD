@@ -167,7 +167,8 @@ producción (sin REPL conectado) no imprime nada mientras nada cambie.
   Si algún día resulta ruidosa, el arreglo es esperar la ventana de conversión
   (~100 ms), que ya no cabe en el muestreo de 80 ms: rediseño del muestreo, no
   reintento.
-- **Banda de plausibilidad en el host** (rechazar floats fuera de −40…300 °C). Tras
+- **Banda de plausibilidad en el host para el IR** (rechazar floats fuera de −40…300 °C;
+  la **termocupla** sí tiene filtro, ver las dos excepciones de abajo). Tras
   §3–§5 el firmware no puede emitir ningún sentinel numérico, y el modo de
   corrupción real del enlace (el Wemos concatenando líneas por desborde de RX, lo
   que motivó `setRxBufferSize(2048)`) produce campos como `"25.2524.71"` que
@@ -178,6 +179,74 @@ producción (sin REPL conectado) no imprime nada mientras nada cambie.
   **cross-check contra el canal secundario** que el emparejamiento de
   `_secondary_idx()` ya hace posible ("IR y termocupla difieren más de X °C"), no
   un rango absoluto.
+  - **08/12/2026 — excepción: `disc_protocol = "old"` (temporal) sí filtra.** El
+    argumento de arriba vale para el disco nuevo. El disco viejo
+    ([DisckWifiArduino](../firmware/DisckWifiArduino/README.md)) manda la TC de
+    `readCelsius()` por SPI bit-bang, y una lectura corrupta **sin bit de falla** sale
+    como número: el 07/12 llegaron −56.25, −56.0 y −0.25 °C intercalados con lecturas de
+    ~72 °C, y el control llevó la temperatura real a +9.25 °C sobre el setpoint
+    (`files_test/DevicesComp/Denat/RESULTADOS.md`). Por eso la rama `old` de
+    [ClientUDP.py](../Drivers/ClientUDP.py) pasa la TC por `_filter_tc` (el filtro es
+    el mismo para los dos protocolos, ver la excepción siguiente; aquí los valores del
+    viejo):
+    - rango 5–150 °C;
+    - salto de más de 15 °C contra la última aceptada, **por lectura** y no por segundo
+      (las ráfagas UDP hacen inútil la tasa). El mayor salto legítimo medido en las tres
+      corridas con el disco viejo fue 7.75 °C. Un cambio que persiste 3 lecturas
+      coherentes entre sí se acepta (re-ancla), así que un escalón real no bloquea la
+      lectura;
+    - un rechazo es `None`: sigue el camino de sensor ausente (se sostiene el último
+      valor, `temp_ts` no se mueve, avisa `temp_source_bad`).
+
+    Umbrales en `settings.json` → `disc_old_tc_filter`; la corrida de PCR guarda
+    `tc_rejected` (`range n / jump m`) en la metadata. Sobre las tres corridas reales
+    descarta exactamente las tres lecturas corruptas y ninguna otra.
+  - **10/12/2026 — excepción: la TC del disco nuevo también se filtra.** La corrida
+    Newn12 (`files/PCR/Newn12_pcr_data_20261208_122205.xlsx`, `disc_protocol` `new`)
+    mostró que el MAX31855 también entrega números imposibles sin bit de falla. Con la TC
+    cruda reconstruida exactamente desde el EMA de α = 0.3 (las 28044 lecturas caen en
+    la rejilla de 0.25 °C del chip, así que no es ruido del host): una lectura aislada
+    de **580.00 °C** entre 67.25 y 65.75 (el EMA que ve el PID llegó a **220.8 °C**), una
+    de 139.5 °C entre 88 y 87, saltos aislados de +14 °C y, en el ciclo 30, unos 3 s no
+    físicos de 130–190 °C con ruido de ±15 °C. Antes de esto la rama `new` no tenía
+    ninguna comprobación (`_parse_temp` ni siquiera rechazaba NaN/inf). Ahora:
+    - **Mismo filtro, configuración propia.** Una sola implementación
+      ([`_filter_tc`](../Drivers/ClientUDP.py)); cada cliente toma los defaults de su
+      protocolo (`TC_FILTER_NEW_DEFAULTS` / `TC_FILTER_OLD_DEFAULTS` en
+      [utils.py](../templates/utils.py)), así que afinar el disco nuevo no mueve el viejo.
+      `settings.json` → `disc_tc_filter` (nuevo) y `disc_old_tc_filter` (viejo), leídos con
+      `read_disc_tc_filter(protocolo)` y pasados por `tc_filter=` en **todos** los
+      `UdpClient` (PCR, test de conexión, Quick Control, Temperature).
+    - **Defaults nuevo:** rango 5–120 °C, salto 8 °C **por lectura**, re-ancla a la 3.ª
+      coherente. 120 °C queda sobre cualquier setpoint o sobrepico (la desnaturalización
+      llega a 95 °C como mucho). 8 °C está por encima de lo normal: el cambio por lectura
+      tiene p99 = 2 °C y p99.9 = 12 °C. Una lectura fuera de rango **no alimenta** la
+      candidata de re-anclaje, así que una racha de basura nunca re-ancla.
+    - **Barrido sobre la TC reconstruida de Newn12** (rechazos rango/salto → EMA máximo en
+      ciclado): 5–150/15 → 18/12 → **129.3 °C** (no basta, es la config del viejo);
+      5–120/15 → 34/5 → 101.2; **5–120/8 → 34/21 → 101.2** (elegido: 55 de 28044
+      lecturas, 0.2 %); 5–120/6 → 34/50 → 99.0; 5–120/8 con 5 coherentes → 34/39 → 99.0.
+      Bajar a 6 °C solo gana ~2 °C de EMA máximo a cambio de más del doble de rechazos por
+      salto.
+    - **No muerde rampas legítimas:** una rampa de 16 °C/s muestreada cada 0.1, 0.3 y 0.5 s
+      (pasos de 1.6, 4.8 y 8.0 °C) pasa sin un solo rechazo; un escalón real de 15 °C se
+      rechaza 2 lecturas y se re-ancla a la 3.ª.
+    - **NaN/inf** se descartan en `_parse_temp` para los tres campos (`t_amb`, `t_obj`,
+      `t_tc`): son `None`, no cuentan en `tc_rejected`. Los campos IR **no** pasan por el
+      filtro de rango ni de salto (fuera de alcance; el IR sigue sin banda por lo de arriba).
+    - **Un rechazo es `None`**, igual que un sensor ausente: no toca `latest_temp` ni
+      `data_temps`; en PCR `_valid()` no marca el canal fresco (el watchdog de «ambas
+      caídas» no lo cuenta), `temp_ts` y `_note_rx` no se mueven, el EMA se sostiene
+      (`α·x + (1−α)·x`, sin cambio medible) y `temp_source_bad` avisa. La muestra sí se
+      anexa a la tabla (con el valor sostenido) para no romper el eje de tiempo.
+    - **Metadata:** `tc_rejected` (`range n / jump m`) se guarda en **ambos** protocolos
+      (antes solo `old`); es la forma de saber, tras una corrida, cuánto recortó el filtro.
+    - **Efecto colateral conocido:** una racha de rechazos más larga que `fresh_age_s`
+      deja el heater apagado hasta la siguiente lectura aceptada (lo correcto con basura:
+      es el camino de «lectura caída» de [pcr_temperature_control.md](pcr_temperature_control.md)
+      §9), y el hueco entre lecturas aceptadas no envejece `_tc_last`: tras un corte
+      largo con la TC cambiando >8 °C, la primera lectura vuelve a pasar por el salto
+      (2 rechazos y re-ancla).
 - **Bump de versión del firmware.** El cambio se aplicó sobre
   `emstat_wifi_v1.9.py` (ya flasheado) con sub-bullet fechado en su encabezado, no
   en un `v1.10`: el peso del cambio está en `mlx90614.py`, que no tiene esquema de
@@ -196,9 +265,14 @@ producción (sin REPL conectado) no imprime nada mientras nada cambie.
 - **Confirmar el flag de error en hardware**: forzar una condición inválida (tapar
   el campo de visión / sensor recién energizado) y ver `MLX90614: lectura fallida`
   seguido del aviso en la UI, en vez de una temperatura absurda.
+- **Filtro de la TC del disco nuevo, sin ver en el equipo (10/12/2026):** validado solo
+  sobre Newn12 reconstruida y con un socket simulado. En la próxima corrida real leer
+  `tc_rejected` de la metadata (Newn12 daría 55; cientos serían raro) y comprobar
+  que el EMA no pasa de ~101 °C ciclando. Si una rampa legítima muerde el salto, subir
+  `disc_tc_filter.jump_c` en el `settings.json` del Pi antes que tocar el código.
 - **PEC en la lectura (04/11/2026):** `read16` lee 2 bytes y no comprueba el PEC, así que
   una palabra corrupta pasa como dato si no toca el bit 15. Falta leer 3 bytes, verificar
   y contar los fallos ([ir_vs_termopar.md](ir_vs_termopar.md) §8).
 
 __author__ = "Edisson A. Naula"
-__date__ = "$ 04/11/2026 $"
+__date__ = "$ 10/12/2026 $"

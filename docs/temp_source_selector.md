@@ -48,7 +48,10 @@ la termocupla por compatibilidad.
 Cualquier campo puede llegar como el literal `"None"` (sensor con excepción) o
 `"NS"` (no sensor). `_parse_temp` (`Drivers/ClientUDP.py`) devuelve `float` o
 `None` en lugar de reventar el parseo de todo el mensaje —antes `float(temps[2])`
-tiraba y se descartaba el broadcast completo—. Por eso `MainGUI.on_message_tester`
+tiraba y se descartaba el broadcast completo—. `nan` / `inf` también son `None`
+(`float()` los parsea), y la termocupla pasa además por un filtro de rango + salto en
+los dos protocolos de disco
+([mlx90614_fiabilidad_lectura.md](mlx90614_fiabilidad_lectura.md) §7). Por eso `MainGUI.on_message_tester`
 (el test de conexión del disco) ahora acepta **cualquiera** de las tres
 temperaturas para confirmar conexión, no sólo la termocupla
 (`ui/MainGUI.py:311-322`).
