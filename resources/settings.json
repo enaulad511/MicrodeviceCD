@@ -109,5 +109,17 @@
         "cool_margin_min": 0.0,
         "cool_margin_max": 15.0,
         "cool_step_max": 3.0
+    },
+    "disc_tc_filter": {
+        "min_c": 5.0,
+        "max_c": 120.0,
+        "jump_c": 8.0,
+        "jump_accept_n": 3
+    },
+    "disc_old_tc_filter": {
+        "min_c": 5.0,
+        "max_c": 150.0,
+        "jump_c": 15.0,
+        "jump_accept_n": 3
     }
 }

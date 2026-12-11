@@ -330,6 +330,10 @@ void setup() {
   digitalWrite(LED_BUILTIN, HIGH); // OFF (active LOW)
 
   WiFi.mode(WIFI_STA);
+  // Radio siempre encendida: en STA el ESP8266 usa MODEM_SLEEP por defecto
+  // (apaga la radio entre beacons del AP) -> latencia y pérdida de paquetes,
+  // peor con el disco girando. El consumo extra no importa aquí.
+  WiFi.setSleepMode(WIFI_NONE_SLEEP);
   WiFi.begin(ssid, password);
 
   // Espera conexión (sin imprimir por Serial)

@@ -49,6 +49,25 @@ los params), perdía el `\n` y **concatenaba el siguiente mensaje** — corrompi
 por igual (se veían dos `EMSTAT:{…}` pegados). El host ya tolera el pegado (parte por
 `EMSTAT:`), pero este buffer evita la corrupción en origen.
 
+## Radio WiFi: sin ahorro de energía y broadcast (11/12/2026)
+
+Con el disco girando se pierden paquetes (temperatura `UDP:` y `EMSTAT:`), sin reinicios:
+el TCP sigue vivo y TCP/UDP pierden `seq` **distintos** → la pérdida está en el WiFi,
+después del fork del Wemos.
+
+- **`WiFi.setSleepMode(WIFI_NONE_SLEEP)`** en `setup()`: en STA el ESP8266 usa
+  `MODEM_SLEEP` por defecto (apaga la radio entre beacons del AP). **Flasheado** por OTA
+  (usuario, 11/12/2026); falta medir el efecto. La potencia TX se deja
+  en el default (ya es el máximo, ~20.5 dBm).
+- **Se mantiene broadcast** (decisión del usuario): unicast a la IP del host daría ACK y
+  reintentos 802.11, pero solo aportaría en modo hotspot.
+- **La temperatura (`UDP:`) va solo por UDP** (decisión del usuario, 11/12): no hay ruta
+  TCP ni selector TCP/UDP en PCR; el selector `Read:` existe solo en electroquímica.
+- **TCP sin reintento de lo no escrito**: si `tcpClient.print` escribe parcial por buffer
+  lleno, lo perdido se descarta; se prefieren los datos más recientes sobre los viejos.
+- Siguiente paso si no basta: ESP32-C3 con **antena externa** (XIAO ESP32C3 /
+  ESP32-C3-MINI-1U) cerca del eje; no una SuperMini con antena integrada.
+
 ## Dead-man switch (seguridad de la celda)
 
 Si el cliente TCP se cae (crash, pérdida de red o idle-timeout) **con un experimento en

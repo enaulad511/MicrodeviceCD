@@ -69,6 +69,9 @@ Los dos primeros pasos se repiten cada vez que haya código local sin subir.
 
 ## Electroquímica (EmStat)
 
+- [~] ⬆ HW — **Wemos sin modem sleep (11/12):** flasheado (usuario, 11/12). Falta comparar
+      la cobertura `seq` TCP/UDP con el disco quieto vs girando. Si sigue perdiendo: ESP32-C3
+      con antena externa ([WemosD1Mini](../firmware/WemosD1Mini/README.md)).
 - [~] ⬆ HW — **Seguridad:** `ABORT` apaga la celda, validado (usuario, 27/11/2026). Falta:
   - el dead-man actúa al matar el host;
   - un fin normal no dispara un ABORT espurio;
